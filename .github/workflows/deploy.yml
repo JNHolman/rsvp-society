@@ -56,7 +56,8 @@ jobs:
       - name: Validate Terraform configuration
         working-directory: ./backend/terraform
         run: |
-          terraform init -backend=false -input=false
+          test -s .terraform.lock.hcl
+          terraform init -backend=false -input=false -lockfile=readonly
           terraform validate
 
       - name: Run complete regression baseline
@@ -115,7 +116,9 @@ jobs:
 
       - name: Terraform Init
         working-directory: ./backend/terraform
-        run: terraform init -input=false
+        run: |
+          test -s .terraform.lock.hcl
+          terraform init -input=false -lockfile=readonly
 
       - name: Verify CloudFront origin secret is configured
         run: |

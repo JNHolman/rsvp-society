@@ -910,9 +910,11 @@ class TestAutomaticWaveScheduling(unittest.TestCase):
         with patch.object(invite_handler, "_get_current_event_strict", return_value={**self.event, "activeEventSlug": "party-one"}), \
              patch.object(invite_handler, "_get_next_wave_number", return_value=2), \
              patch.object(invite_handler, "_event_start_utc", return_value=self.now + timedelta(days=5)), \
+             patch.object(invite_handler, "datetime", wraps=datetime) as clock, \
              patch.object(invite_handler, "handle_preview", return_value=preview) as preview_mock, \
              patch.object(invite_handler, "handle_send", return_value=sent) as send_mock, \
              patch.object(invite_handler, "_admin_token", return_value="host-token"):
+            clock.now.return_value = self.now
             result = invite_handler._handle_auto_wave_schedule(schedule_event)
         self.assertEqual(result["statusCode"], 200)
         preview_mock.assert_called_once()
