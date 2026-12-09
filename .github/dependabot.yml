@@ -5,6 +5,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # HCSEC-2026-64: freeze HashiCorp action updates pending vendor clearance.
+    ignore:
+      - dependency-name: "hashicorp/setup-terraform"
 
   - package-ecosystem: pip
     directory: "/backend/lambda"
@@ -16,4 +19,5 @@ updates:
     directory: "/backend/terraform"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    # HCSEC-2026-64: temporarily suspend Terraform version updates.
+    open-pull-requests-limit: 0
