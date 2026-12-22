@@ -67,48 +67,31 @@ I chose serverless AWS services because event activity is concentrated around in
 
 ```mermaid
 flowchart TD
-    Guest["Member or guest"]
-    Host["Event host"]
-    Site["Website and host dashboard<br/>Netlify frontend package"]
+    Site["Website and host dashboard<br/>Netlify frontend"]
     Quo["Quo SMS"]
     Claude["Anthropic Claude"]
 
-    Guest -->|Membership request| Site
-    Host -->|Manage events and check in| Site
-    Guest <-->|Text messages| Quo
+    Site -->|HTTPS| Edge
+    Quo -->|Signed webhooks| Edge
 
     subgraph AWS["AWS"]
-        Edge["CloudFront API distribution"]
-        API["Regional API Gateway<br/>Protected by AWS WAF"]
-        Functions["Python Lambda functions<br/>Membership, events, invitations,<br/>SMS and check-in"]
-        Data[("DynamoDB<br/>Members, events and attendance")]
+        Edge["CloudFront"]
+        API["API Gateway + regional WAF"]
+        Lambda["Python Lambda<br/>Event and guest management"]
+        Data[("DynamoDB")]
         Schedule["EventBridge Scheduler"]
-        Secrets["Secrets Manager"]
-        Metrics["CloudWatch"]
-        Alerts["SNS alerts"]
-        Photos["CloudFront photo distribution"]
-        Bucket[("S3 photo storage")]
+        Monitor["CloudWatch and SNS"]
 
-        Edge --> API --> Functions
-        Functions <--> Data
-        Functions -->|Create schedules| Schedule
-        Schedule -->|Invoke| Functions
-        Functions -->|Read credentials| Secrets
-        Functions -.->|Logs and metrics| Metrics
-        API -.->|Metrics| Metrics
-        Data -.->|Metrics| Metrics
-        Metrics --> Alerts
-        Photos -->|Origin access control| Bucket
+        Edge --> API --> Lambda
+        Schedule -->|Scheduled work| Lambda
+        Lambda <-->|Read and write| Data
+        Lambda -.->|Logs and metrics| Monitor
     end
 
-    Site -->|HTTPS requests| Edge
-    Guest -->|Photo requests| Photos
-    Quo -->|Signed inbound webhooks| Edge
-    Functions -->|Send SMS| Quo
-    Functions <-->|Conversation context and response| Claude
+    Lambda <-->|Conversation context| Claude
 ```
 
-The website and SMS messages use the same backend. Lambda functions apply the event rules, store guest-list changes in DynamoDB and call Claude when a conversation needs more than a fixed response. Photos have a separate delivery path.
+The website and incoming SMS messages use the same API. Lambda functions apply event rules, save guest-list changes, send replies through Quo and call Claude for conversational responses. Photos are served separately through CloudFront and S3. Secrets Manager supplies credentials.
 
 | Component | Responsibility |
 | --- | --- |
