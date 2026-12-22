@@ -25,7 +25,7 @@ import unittest
 from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
-# ── Region must be set before any boto3 import hits a live endpoint ───────────
+# Region must be set before any boto3 import hits a live endpoint
 os.environ["AWS_DEFAULT_REGION"]    = "us-east-1"
 os.environ["AWS_ACCESS_KEY_ID"]     = "test"
 os.environ["AWS_SECRET_ACCESS_KEY"] = "test"
@@ -37,7 +37,7 @@ except ImportError:
 
 import boto3
 
-# ── Lambda env vars ───────────────────────────────────────────────────────────
+# Lambda env vars
 os.environ.setdefault("MEMBERS_TABLE_NAME",      "rsvp-members-test")
 os.environ.setdefault("INVITES_TABLE_NAME",      "rsvp-event-invites-test")
 os.environ.setdefault("EVENTS_TABLE_NAME",       "rsvp-events-test")
@@ -53,7 +53,7 @@ os.environ.setdefault("ADMIN_TOKEN_SECRET_ID",   "rsvp/admin-token-test")
 
 ADMIN_TOKEN = "test-admin-token-abc123"
 
-# ── Module names that carry module-level boto3 resources ─────────────────────
+# Module names that carry module-level boto3 resources
 # These must be reloaded inside each mock_aws context so they get fresh
 # moto-intercepted clients rather than the real ones created at import time.
 _RELOAD_MODULES = [
@@ -89,7 +89,7 @@ def _reload_lambda_modules():
     import reminder_handler  # noqa: F401
 
 
-# ── Table provisioning ────────────────────────────────────────────────────────
+# Table provisioning
 
 def _create_tables():
     ddb = boto3.resource("dynamodb", region_name="us-east-1")
@@ -246,7 +246,7 @@ def _seed_active_event(event_id: str = "test-event", **overrides) -> dict:
 
 
 
-# ── Request factory ───────────────────────────────────────────────────────────
+# Request factory
 
 def _event(
     method: str,
@@ -267,7 +267,7 @@ def _event(
     }
 
 
-# ── Test cases ────────────────────────────────────────────────────────────────
+# Test cases
 
 class TestFinalizeAttendance(unittest.TestCase):
     def test_close_event_marks_unattended_as_no_show_and_locks(self):
@@ -971,7 +971,7 @@ class TestReminderSchedulePrecision(unittest.TestCase):
             self.assertTrue(result["skipped"])
             self.assertEqual(result["reason"], "not the right minute")
 
-# ── Runner ────────────────────────────────────────────────────────────────────
+# Runner
 
 class TestAccessRequestNameCapture(unittest.TestCase):
     def test_access_request_stores_last_name_from_structured_fields(self):
@@ -1905,6 +1905,31 @@ class TestDeepAuditRegressions(unittest.TestCase):
             self.assertEqual(member["city"], "Louisville")
             self.assertTrue(member["smsOptIn"])
             self.assertEqual(member["smsOptInConfirmationSource"], "csv_import_attestation")
+
+    def test_import_shared_profile_and_attested_consent_rules(self):
+        with mock_aws():
+            _create_tables()
+            _reload_lambda_modules()
+            import admin_member_routes as routes
+            table = boto3.resource("dynamodb").Table("rsvp-members-test")
+            new, existing, stopped = "+15025551210", "+15025551211", "+15025551212"
+            table.put_item(Item={"phone": existing, "source": "web", "smsOptInAt": "original"})
+            table.put_item(Item={"phone": stopped, "status": "PENDING", "optOut": True})
+            profile = {"firstName": " Jordan ", "lastName": "L" * 121, "email": "E" * 201,
+                       "tags": " T ", "instagram": "I" * 81, "smsOptIn": "off"}
+            rows = [{**profile, "phone": phone} for phone in (new, existing, stopped)]
+            self.assertEqual(self._import(routes, members=rows, consentConfirmed=True)["imported"], 3)
+            for phone in (new, existing, stopped):
+                item = table.get_item(Key={"phone": phone})["Item"]
+                self.assertEqual((item["name"], item["lastName"], item["email"], item["tags"], item["instagram"]),
+                                 ("Jordan", "L" * 120, "E" * 200, "T", "I" * 80))
+                self.assertEqual(item["smsOptIn"], phone != stopped)
+                self.assertEqual("smsOptInConfirmedAt" in item, phone != stopped)
+                if phone == existing:
+                    self.assertEqual((item["source"], item["smsOptInAt"]), ("web", "original"))
+                if phone == stopped:
+                    self.assertEqual(item["status"], "PENDING")
+                    self.assertTrue(item["optOut"])
 
     def test_import_without_attestation_preserves_consent_provenance(self):
         with mock_aws():

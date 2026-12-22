@@ -1,22 +1,10 @@
 import { apiJson, fetchAllPages } from './api.js';
 import { ROUTES } from './constants.js';
-import { getKnownEvent, rememberEvent, state } from './state.js';
+import { getKnownEvent, parseBool, rememberEvent, state } from './state.js';
 import { $, appendChildren, createNode, reportError, showToast } from './ui.js';
 
 const EVENT_LIST_ENDPOINTS = [ROUTES.ADMIN_EVENTS];
 const STRICT_ANALYTICS_STORAGE_KEY = 'rsvp_analytics_strict';
-
-function parseBool(value) {
-  if (typeof value === 'boolean') return value;
-  if (value == null) return false;
-  if (typeof value === 'number') return value !== 0;
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    if (['true', '1', 'yes', 'y', 'on'].includes(normalized)) return true;
-    if (['false', '0', 'no', 'n', 'off', ''].includes(normalized)) return false;
-  }
-  return Boolean(value);
-}
 
 let analyticsWarnings = [];
 
@@ -73,7 +61,7 @@ function assertAnalyticsComplete() {
 
 function normalizeEventList(payload) {
   if (Array.isArray(payload)) return payload;
-  return payload?.events || payload?.items || payload?.history || payload?.data || [];
+  return payload?.events ?? payload?.items ?? payload?.history ?? payload?.data;
 }
 
 function getCurrentEventIdentifier() {
@@ -220,7 +208,7 @@ async function fetchMemberPools() {
   const statuses = ['APPROVED', 'PENDING', 'DENIED'];
   const responses = await Promise.all(statuses.map(async (status) => {
     try {
-      const { pages, items } = await fetchAllPages(`${ROUTES.ADMIN_MEMBERS}?status=${encodeURIComponent(status)}`, (payload) => payload?.members || []);
+      const { pages, items } = await fetchAllPages(`${ROUTES.ADMIN_MEMBERS}?status=${encodeURIComponent(status)}`, (payload) => payload.members);
       const first = pages[0] || {};
       const deduped = dedupeMembersByPhone(items);
       return {
@@ -249,7 +237,7 @@ async function deriveAttendanceFromEvents(events) {
 
   await Promise.all(events.map(async (event) => {
     try {
-      const { items } = await fetchAllPages(`${ROUTES.ADMIN_MEMBER_CONFIRMED}?eventId=${encodeURIComponent(event.slug)}`, (payload) => payload?.members || []);
+      const { items } = await fetchAllPages(`${ROUTES.ADMIN_MEMBER_CONFIRMED}?eventId=${encodeURIComponent(event.slug)}`, (payload) => payload.members);
       const perEventSeen = new Set();
       items.forEach((member) => {
         if (!getAttendedFlag(member)) return;
@@ -315,7 +303,16 @@ function createRateCard(value, label, toneClass) {
   );
 }
 
-function createSplitCard(title, rows) {
+function createGenderCard(title, byGender, field) {
+  const men = byGender.M?.[field] || 0;
+  const women = byGender.F?.[field] || 0;
+  const other = byGender.O?.[field] || 0;
+  const total = men + women + other;
+  const rows = [
+    ['Women', `${women} · ${ratePercent(null, women, total)}%`],
+    ['Men', `${men} · ${ratePercent(null, men, total)}%`],
+    ['Other', other],
+  ];
   const card = createNode('div', { className: 'analytics-split-card' });
   appendChildren(card, createNode('div', { className: 'analytics-split-title', text: title }));
   rows.forEach(([label, value]) => {
@@ -404,41 +401,40 @@ function createWaveRow(wave, waveData) {
   return row;
 }
 
-function renderEventAnalyticsView({
-  eventId,
-  meta,
-  totals,
-  byGender,
-  byTier,
-  byWave,
-  confirmRatePct,
-  showRatePct,
-  ghostRatePct,
-  noResponseRatePct,
-  attendedFunnelPct,
-}) {
+function ratePercent(rate, count, total) {
+  return Math.round(Number(rate ?? (total > 0 ? (count / total) * 100 : 0)) || 0);
+}
+
+function renderEventAnalyticsView(eventId, meta, analytics) {
   const body = $('event-analytics-body');
   if (!body) return;
+
+  const totals = analytics.totals || {};
+  const rates = analytics.rates || {};
+  const byGender = analytics.by_gender || {};
+  const byTier = analytics.by_tier || {};
+  const byWave = analytics.by_wave || {};
+  const invited = totals.invited || 0;
+  const confirmed = totals.confirmed || 0;
+  const expected = totals.expected_headcount || confirmed;
+  const checkedIn = totals.checked_in_headcount || totals.attended || 0;
+  const noShow = totals.no_show_headcount || totals.no_show || 0;
+  const noResponse = totals.no_response || 0;
+
+  const settled = analytics.attendanceSettled !== false;
+  const confirmRatePct = ratePercent(rates.confirm_rate, confirmed, invited);
+  const noResponseRatePct = ratePercent(rates.no_response_rate, noResponse, invited);
+  const showRatePct = settled ? ratePercent(rates.show_rate, checkedIn, totals.expected_headcount) : null;
+  const ghostRatePct = settled ? ratePercent(rates.no_show_rate, noShow, totals.expected_headcount) : null;
+  const showLabel = settled ? `${showRatePct}%` : 'Pending';
+  const ghostLabel = settled ? `${ghostRatePct}%` : 'Pending';
+  const attendedFunnelPct = Math.round((checkedIn / Math.max(invited, 1)) * 100);
 
   const venue = meta.venue || '—';
   const city = meta.city || '—';
   const date = meta.date || '—';
   const capacity = meta.capacity || '—';
   const eventName = meta.slug || eventId;
-
-  const invitedMen = (byGender.M || {}).invited || 0;
-  const invitedWomen = (byGender.F || {}).invited || 0;
-  const invitedOther = (byGender.O || {}).invited || 0;
-  const attendedMen = (byGender.M || {}).attended || 0;
-  const attendedWomen = (byGender.F || {}).attended || 0;
-  const attendedOther = (byGender.O || {}).attended || 0;
-
-  const totalInvitedGender = invitedMen + invitedWomen + invitedOther;
-  const totalAttendedGender = attendedMen + attendedWomen + attendedOther;
-  const invitedWomenPct = totalInvitedGender > 0 ? Math.round((invitedWomen / totalInvitedGender) * 100) : 0;
-  const invitedMenPct = totalInvitedGender > 0 ? Math.round((invitedMen / totalInvitedGender) * 100) : 0;
-  const attendedWomenPct = totalAttendedGender > 0 ? Math.round((attendedWomen / totalAttendedGender) * 100) : 0;
-  const attendedMenPct = totalAttendedGender > 0 ? Math.round((attendedMen / totalAttendedGender) * 100) : 0;
 
   const root = document.createDocumentFragment();
 
@@ -457,15 +453,15 @@ function renderEventAnalyticsView({
 
   const summaryGrid = createNode('div', { className: 'analytics-grid' });
   [
-    createSummaryStat(totals.invited || 0, 'Members Invited'),
-    createSummaryStat(totals.confirmed || 0, 'Members Confirmed', 'gold'),
-    createSummaryStat(totals.expected_headcount || totals.confirmed || 0, 'Expected Headcount', 'gold'),
-    createSummaryStat(totals.checked_in_headcount || totals.attended || 0, 'Checked In', 'green'),
+    createSummaryStat(invited, 'Members Invited'),
+    createSummaryStat(confirmed, 'Members Confirmed', 'gold'),
+    createSummaryStat(expected, 'Expected Headcount', 'gold'),
+    createSummaryStat(checkedIn, 'Checked In', 'green'),
     createSummaryStat(totals.plus_one_confirmed || 0, '+1 Confirmed', 'dim'),
     createSummaryStat(totals.plus_one_attended || 0, '+1 Attended', 'green'),
     createSummaryStat(totals.plus_one_no_show || 0, '+1 No-Show', 'dim'),
-    createSummaryStat(totals.no_show_headcount || totals.no_show || 0, 'No-Show Headcount', 'dim'),
-    createSummaryStat(totals.no_response || 0, 'No Response', 'dim'),
+    createSummaryStat(noShow, 'No-Show Headcount', 'dim'),
+    createSummaryStat(noResponse, 'No Response', 'dim'),
     createSummaryStat(totals.declined || 0, 'Declined', 'dim'),
   ].forEach((card) => summaryGrid.appendChild(card));
   root.appendChild(summaryGrid);
@@ -475,11 +471,11 @@ function renderEventAnalyticsView({
   const funnelPanel = createAnalyticsPanel('Conversion Funnel');
   const funnel = createNode('div', { className: 'analytics-funnel' });
   [
-    createFunnelRow('Members Invited', totals.invited || 0, '', 100),
-    createFunnelRow('Members Confirmed', totals.confirmed || 0, `${confirmRatePct}%`, confirmRatePct),
-    createFunnelRow('Expected Headcount', totals.expected_headcount || totals.confirmed || 0, '', confirmRatePct),
-    createFunnelRow('Checked In Headcount', totals.checked_in_headcount || totals.attended || 0, showRatePct == null ? 'Pending' : `${showRatePct}%`, attendedFunnelPct, 'green-fill'),
-    createFunnelRow('No-Show Headcount', totals.no_show_headcount || totals.no_show || 0, ghostRatePct == null ? 'Pending' : `${ghostRatePct}%`, ghostRatePct, 'red-fill'),
+    createFunnelRow('Members Invited', invited, '', 100),
+    createFunnelRow('Members Confirmed', confirmed, `${confirmRatePct}%`, confirmRatePct),
+    createFunnelRow('Expected Headcount', expected, '', confirmRatePct),
+    createFunnelRow('Checked In Headcount', checkedIn, showLabel, attendedFunnelPct, 'green-fill'),
+    createFunnelRow('No-Show Headcount', noShow, ghostLabel, ghostRatePct, 'red-fill'),
   ].forEach((row) => funnel.appendChild(row));
   funnelPanel.appendChild(funnel);
 
@@ -487,9 +483,9 @@ function renderEventAnalyticsView({
   const rateGrid = createNode('div', { className: 'analytics-rate-grid' });
   [
     createRateCard(`${confirmRatePct}%`, 'Confirm Rate', 'analytics-rate-value-gold'),
-    createRateCard(showRatePct == null ? 'Pending' : `${showRatePct}%`, 'Show Rate', 'analytics-rate-value-green'),
+    createRateCard(showLabel, 'Show Rate', 'analytics-rate-value-green'),
     createRateCard(`${noResponseRatePct}%`, 'No Response', 'analytics-rate-value-dim'),
-    createRateCard(ghostRatePct == null ? 'Pending' : `${ghostRatePct}%`, 'Ghost Rate', 'analytics-rate-value-red'),
+    createRateCard(ghostLabel, 'Ghost Rate', 'analytics-rate-value-red'),
   ].forEach((card) => rateGrid.appendChild(card));
   ratesPanel.appendChild(rateGrid);
 
@@ -499,16 +495,8 @@ function renderEventAnalyticsView({
   const secondGrid = createNode('div', { className: 'analytics-grid-2 analytics-grid-2-spaced' });
   const genderPanel = createAnalyticsPanel('Gender Mix');
   const splitGrid = createNode('div', { className: 'analytics-split-grid' });
-  splitGrid.appendChild(createSplitCard('Invited', [
-    ['Women', `${invitedWomen} · ${invitedWomenPct}%`],
-    ['Men', `${invitedMen} · ${invitedMenPct}%`],
-    ['Other', invitedOther],
-  ]));
-  splitGrid.appendChild(createSplitCard('Attended', [
-    ['Women', `${attendedWomen} · ${attendedWomenPct}%`],
-    ['Men', `${attendedMen} · ${attendedMenPct}%`],
-    ['Other', attendedOther],
-  ]));
+  splitGrid.appendChild(createGenderCard('Invited', byGender, 'invited'));
+  splitGrid.appendChild(createGenderCard('Attended', byGender, 'attended'));
   genderPanel.appendChild(splitGrid);
 
   const tierPanel = createAnalyticsPanel('By Tier');
@@ -642,34 +630,8 @@ export async function loadEventAnalytics(eventId) {
     const analyticsData = await apiJson(`${ROUTES.ADMIN_EVENT_ANALYTICS}?eventId=${encodeURIComponent(eventId)}`);
     const analytics = analyticsData.analytics || {};
     const meta = await resolveEventMeta(eventId, analyticsData);
-    const totals = analytics.totals || {};
-    const byGender = analytics.by_gender || {};
-    const byTier = analytics.by_tier || {};
-    const byWave = analytics.by_wave || {};
-
-    const rates = analytics.rates || {};
-    const confirmRatePct = Math.round(Number(rates.confirm_rate ?? ((totals.invited > 0 ? (totals.confirmed / totals.invited) * 100 : 0))) || 0);
-    const showRatePct = analytics.attendanceSettled === false ? null : Math.round(Number(rates.show_rate ?? ((totals.expected_headcount > 0 ? ((totals.checked_in_headcount || totals.attended || 0) / totals.expected_headcount) * 100 : 0))) || 0);
-    const noResponseRatePct = Math.round(Number(rates.no_response_rate ?? ((totals.invited > 0 ? ((totals.no_response || 0) / totals.invited) * 100 : 0))) || 0);
-    const ghostRatePct = analytics.attendanceSettled === false ? null : Math.round(Number(rates.no_show_rate ?? ((totals.expected_headcount > 0 ? ((totals.no_show_headcount || totals.no_show || 0) / totals.expected_headcount) * 100 : 0))) || 0);
-
-    const funnelMax = Math.max(totals.invited || 0, 1);
-    const attendedFunnelPct = Math.round(((totals.checked_in_headcount || totals.attended || 0) / funnelMax) * 100);
-
     $('analytics-subtitle').textContent = buildEventLabel(meta, eventId);
-    renderEventAnalyticsView({
-      eventId,
-      meta,
-      totals,
-      byGender,
-      byTier,
-      byWave,
-      confirmRatePct,
-      showRatePct,
-      ghostRatePct,
-      noResponseRatePct,
-      attendedFunnelPct,
-    });
+    renderEventAnalyticsView(eventId, meta, analytics);
 
     // Attendance is read-only here; the door page records arrivals.
   } catch (error) {

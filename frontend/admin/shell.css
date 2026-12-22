@@ -312,44 +312,8 @@ body { font-size: 14px; }
   outline: none;
 }
 
-/* Runtime member profile drawer */
-.drawer-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 560;
-  display: flex;
-  justify-content: flex-end;
-  background: rgba(6,6,8,.72);
-  backdrop-filter: blur(10px);
-}
-.drawer-panel {
-  width: min(520px, 94vw);
-  height: 100vh;
-  overflow-y: auto;
-  background: linear-gradient(135deg, rgba(12,12,16,.99), rgba(6,6,8,.99));
-  border-left: 1px solid rgba(212,185,106,.16);
-  box-shadow: -28px 0 80px rgba(0,0,0,.42);
-  padding: 28px;
-}
-.drawer-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  background: linear-gradient(180deg, rgba(12,12,16,.99), rgba(12,12,16,.94));
-  padding-bottom: 14px;
-  margin-bottom: 18px;
-}
-.drawer-title { margin-bottom: 0; }
 .member-row { cursor: pointer; }
 .member-row:hover td { background: rgba(212,185,106,.045); }
-@media (max-width: 720px) {
-  .drawer-panel { width: 100vw; padding: 22px; }
-}
-
 
 /* Operations overview */
 .overview-hero { display:flex; justify-content:space-between; gap:32px; align-items:flex-end; padding:12px 0 32px; border-bottom:1px solid rgba(212,185,106,.09); margin-bottom:24px; }

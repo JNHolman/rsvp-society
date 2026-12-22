@@ -38,10 +38,8 @@ resource "aws_cloudfront_function" "sanitize_viewer_ip" {
   EOT
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
 # ACM Certificate for api.rsvpsociety.com
 # Must be in us-east-1 for CloudFront
-# ─────────────────────────────────────────────────────────────────────────────
 resource "aws_acm_certificate" "api" {
   domain_name       = "api.rsvpsociety.com"
   validation_method = "DNS"
@@ -68,9 +66,7 @@ output "acm_dns_validation_record" {
   description = "Add this CNAME record to Squarespace DNS to validate the certificate"
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
 # CloudFront distribution
-# ─────────────────────────────────────────────────────────────────────────────
 locals {
   api_gateway_origin_id = "rsvp-api-gateway"
   api_gateway_domain    = "${aws_api_gateway_rest_api.api.id}.execute-api.${data.aws_region.current.name}.amazonaws.com"

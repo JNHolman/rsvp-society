@@ -3,16 +3,6 @@ import { rememberEvent, state } from './state.js';
 import { REMINDER_MODES, ROUTES, VIBE_TAGS } from './constants.js';
 import { $, appendChildren, clearNode, createNode, setHidden, showToast, openModal, closeModal } from './ui.js';
 
-const TIMEZONE_LABELS = Object.freeze({
-  'America/New_York': 'Eastern Time (ET)',
-  'America/Chicago': 'Central Time (CT)',
-  'America/Denver': 'Mountain Time (MT)',
-  'America/Los_Angeles': 'Pacific Time (PT)',
-  'America/Phoenix': 'Arizona Time (MST)',
-  'America/Anchorage': 'Alaska Time (AKT)',
-  'Pacific/Honolulu': 'Hawaii Time (HT)',
-});
-
 const EVENT_STATUS_LABELS = Object.freeze({
   DRAFT: 'Draft',
   LIVE: 'Live',
@@ -27,18 +17,13 @@ const VALID_EVENT_TRANSITIONS = Object.freeze({
 
 const ACTIVE_ELIGIBLE_STATUSES = new Set(['LIVE']);
 
-let eventFormMode = 'edit';
-let eventFormSourceSlug = '';
+let isNewEvent = false;
 
 function setEventEditorOpen(open) {
   const shell = $('event-editor-shell') || document.querySelector('.event-form');
   if (!shell) return;
   shell.classList.toggle('is-closed', !open);
   if (open) shell.scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
-
-function timezoneLabel(value) {
-  return TIMEZONE_LABELS[value] || value || 'America/New_York';
 }
 
 function formatDateForDisplay(value) {
@@ -244,7 +229,9 @@ function setEventStatusOptions(currentStatus = 'DRAFT') {
   }
 }
 
-function fillEventForm(event = {}) {
+function fillEventForm(record) {
+  const event = record ?? {};
+  isNewEvent = !record;
   $('ev-id').value = event.eventSlug || event.eventId || '';
   $('ev-label').value = event.event_label || event.label || '';
   $('ev-date').value = event.date || '';
@@ -253,17 +240,13 @@ function fillEventForm(event = {}) {
   if ($('ev-zip')) $('ev-zip').value = event.eventZipCode || '';
   if ($('ev-promotion-radius')) $('ev-promotion-radius').value = event.promotionRadiusMiles || '';
   $('ev-capacity').value = event.capacity || '';
-  if ($('ev-show-rate')) $('ev-show-rate').value = Math.round(Number(event.expectedShowRate ?? 0.60) * 100);
+  if ($('ev-show-rate')) $('ev-show-rate').value = isNewEvent ? '' : Math.round(Number(event.expectedShowRate ?? 0.60) * 100);
   const isArchived = Boolean(event.archived) || String(event.event_status || '').toUpperCase() === 'ARCHIVED';
-  if ($('ev-status')) {
-    $('ev-status').value = event.event_status || 'DRAFT';
-    setEventStatusOptions(event.event_status || 'DRAFT');
-    $('ev-status').disabled = isArchived;
+  setEventStatusOptions(event.event_status);
+  for (const id of ['ev-status', 'event-save-active-btn', 'event-save-btn']) {
+    const control = $(id);
+    if (control) control.disabled = isArchived;
   }
-  const saveActiveBtn = $('event-save-active-btn');
-  if (saveActiveBtn) saveActiveBtn.disabled = isArchived;
-  const saveBtn = $('event-save-btn');
-  if (saveBtn) saveBtn.disabled = isArchived;
   $('ev-timezone').value = event.event_timezone || 'America/New_York';
   $('ev-venue').value = event.venue || '';
   $('ev-address').value = event.address || '';
@@ -279,16 +262,11 @@ function fillEventForm(event = {}) {
   if ($('ev-section-info')) $('ev-section-info').value = event.sectionInfo || '';
   if ($('ev-parking-info')) $('ev-parking-info').value = event.parkingInfo || event.parking_info || '';
   if ($('ev-end-time')) $('ev-end-time').value = normalizeTimeInput(event.endTime || '');
-  if (event.event_type) {
-    $('ev-type').value = event.event_type;
-    updateVibeTags();
-    if (event.vibe_tag) $('ev-vibe-tag').value = event.vibe_tag;
-  } else {
-    $('ev-type').value = '';
-    updateVibeTags();
-  }
-  if ($('ev-remind-day-before-time')) $('ev-remind-day-before-time').value = normalizeTimeInput(event.day_before_send_time || '18:00') || '18:00';
-  if ($('ev-remind-day-of-time')) $('ev-remind-day-of-time').value = normalizeTimeInput(event.day_of_send_time || '11:00') || '11:00';
+  $('ev-type').value = event.event_type || '';
+  updateVibeTags();
+  if (event.event_type && event.vibe_tag) $('ev-vibe-tag').value = event.vibe_tag;
+  if ($('ev-remind-day-before-time')) $('ev-remind-day-before-time').value = normalizeTimeInput(event.day_before_send_time) || '18:00';
+  if ($('ev-remind-day-of-time')) $('ev-remind-day-of-time').value = normalizeTimeInput(event.day_of_send_time) || '11:00';
   const timing = event.reminderTiming || REMINDER_MODES.MANUAL;
   $('ev-remind-day-before').checked = timing.includes(REMINDER_MODES.DAY_BEFORE) || timing === REMINDER_MODES.BOTH;
   $('ev-remind-day-of').checked = timing.includes(REMINDER_MODES.DAY_OF) || timing === REMINDER_MODES.BOTH;
@@ -299,19 +277,11 @@ function fillEventForm(event = {}) {
   $('jade-day-before-preview').value = savedDayBeforeTemplate;
   $('jade-day-of-preview').value = savedDayOfTemplate;
   const lockStatus = $('template-lock-status');
-  if (hasSavedTemplates) {
-    setHidden('jade-preview-panel', false);
-    if (lockStatus) {
-      lockStatus.textContent = '✓ Templates locked';
-      lockStatus.classList.remove('is-muted');
-      lockStatus.classList.add('is-success');
-    }
-  } else {
-    setHidden('jade-preview-panel', true);
-    if (lockStatus) {
-      lockStatus.textContent = '';
-      lockStatus.classList.remove('is-muted', 'is-success');
-    }
+  setHidden('jade-preview-panel', !hasSavedTemplates);
+  if (lockStatus) {
+    lockStatus.textContent = hasSavedTemplates ? '✓ Templates locked' : '';
+    lockStatus.classList.remove('is-muted');
+    lockStatus.classList.toggle('is-success', hasSavedTemplates);
   }
 }
 
@@ -338,8 +308,6 @@ function createEventListCard(event = {}) {
     state.currentEvent = event;
     fillEventForm(event);
     setEventEditorOpen(true);
-    eventFormMode = 'edit';
-    eventFormSourceSlug = slug;
     showToast(`Loaded ${displayEventTitle(event)}`, 'success');
   });
   const canSetActive = !event.active && !event.archived && status !== 'ARCHIVED';
@@ -479,8 +447,6 @@ function duplicateEventBySlug(slug) {
       if (data.event) {
         state.currentEvent = data.event;
         fillEventForm(data.event);
-        eventFormMode = 'edit';
-        eventFormSourceSlug = eventSlug(data.event);
       }
       await loadEventsList();
     } catch (error) {
@@ -491,39 +457,6 @@ function duplicateEventBySlug(slug) {
   openModal({ kicker: 'Event Control', title: 'Duplicate event', body, actions: [cancel, confirm] });
 }
 
-function renderEventCurrent(fields = []) {
-  const grid = clearNode('event-current-grid');
-  if (!grid) return;
-  const fieldMap = Object.fromEntries(fields.map((field) => [field.label, field.val || '—']));
-  const title = state.currentEvent?.event_label || fieldMap.Event || 'Current Event';
-  const status = String(state.currentEvent?.event_status || 'DRAFT').toUpperCase();
-  const subtitle = [fieldMap.Date, fieldMap.Start, fieldMap.Venue]
-    .filter((value) => value && value !== '—')
-    .join(' · ') || 'No Live event loaded';
-
-  const hero = createNode('div', { className: 'event-active-card' });
-  const copy = createNode('div', { className: 'event-active-copy' });
-  appendChildren(
-    copy,
-    createNode('div', { className: 'event-command-kicker', text: status }),
-    createNode('div', { className: 'event-command-title', text: title }),
-    createNode('div', { className: 'event-command-subtitle', text: subtitle }),
-  );
-
-  const stats = createNode('div', { className: 'event-active-stats' });
-  [
-    ['Capacity', fieldMap.Capacity || '—'],
-    ['Reminders', fieldMap.Reminders || 'manual'],
-  ].forEach(([label, value]) => {
-    const item = createNode('div', { className: 'event-command-stat' });
-    appendChildren(item, createNode('span', { text: label }), createNode('strong', { text: value || '—' }));
-    stats.appendChild(item);
-  });
-
-  appendChildren(hero, copy, stats);
-  grid.appendChild(hero);
-}
-
 export async function loadCurrentEvent() {
   try {
     const data = await apiJson(ROUTES.ADMIN_EVENT);
@@ -532,66 +465,20 @@ export async function loadCurrentEvent() {
       state.currentEvent = event;
       rememberEvent(event);
       fillEventForm(event);
-      eventFormMode = 'edit';
-      eventFormSourceSlug = eventSlug(event);
-      renderEventCurrent([
-        { label: 'Event', val: event.eventSlug || event.eventId },
-        { label: 'Status', val: event.event_status || 'DRAFT' },
-        { label: 'Date', val: formatDateForDisplay(event.date) },
-        { label: 'Start', val: formatTimeForDisplay(event.startTime) },
-        { label: 'Venue', val: event.venue ? `${event.venue}${event.revealVenue ? ' ✓ revealed' : ' — hidden'}` : '' },
-        { label: 'Capacity', val: event.capacity ? `${event.capacity}` : '' },
-        { label: 'City', val: event.city || '' },
-        { label: 'Time Zone', val: timezoneLabel(event.event_timezone) },
-        { label: 'Reminders', val: event.reminderTiming || 'manual' },
-        { label: 'Dress', val: event.dresscode || '' },
-      ]);
-      $('event-current-display')?.classList.remove('visible');
     } else {
       state.currentEvent = null;
-      renderEventCurrent([]);
-      $('event-current-display')?.classList.remove('visible');
       setEventStatusOptions('DRAFT');
     }
-    await loadEventsList();
   } catch (error) {
     showToast(`Event load failed: ${error.message}`, 'error');
-    await loadEventsList();
   }
+  await loadEventsList();
 }
-
-function clearEventForm() {
-  ['ev-id','ev-label','ev-date','ev-time','ev-city','ev-zip','ev-promotion-radius','ev-capacity','ev-show-rate','ev-venue','ev-address','ev-dresscode','ev-jade-notes','ev-ticket-url','ev-section-info','ev-parking-info','ev-end-time'].forEach((id) => {
-    const el = $(id);
-    if (el) el.value = '';
-  });
-  if ($('ev-status')) { $('ev-status').value = 'DRAFT'; $('ev-status').disabled = false; }
-  setEventStatusOptions('DRAFT');
-  if ($('event-save-btn')) $('event-save-btn').disabled = false;
-  if ($('event-save-active-btn')) $('event-save-active-btn').disabled = false;
-  if ($('ev-timezone')) $('ev-timezone').value = 'America/New_York';
-  if ($('ev-reveal-venue')) $('ev-reveal-venue').checked = false;
-  $('ev-venue-mode').value = '48_hours';
-  syncReminderTimingUi();
-  if ($('ev-allow-plus-ones')) $('ev-allow-plus-ones').checked = false;
-  if ($('ev-remind-day-before')) $('ev-remind-day-before').checked = false;
-  if ($('ev-remind-day-of')) $('ev-remind-day-of').checked = false;
-  if ($('ev-remind-day-before-time')) $('ev-remind-day-before-time').value = '18:00';
-  if ($('ev-remind-day-of-time')) $('ev-remind-day-of-time').value = '11:00';
-  if ($('ev-type')) $('ev-type').value = '';
-  updateVibeTags();
-  ['jade-invite-preview','jade-day-before-preview','jade-day-of-preview'].forEach((id) => { if ($(id)) $(id).value = ''; });
-  setHidden('jade-preview-panel', true);
-  $('event-current-display')?.classList.remove('visible');
-  eventFormMode = 'new';
-  eventFormSourceSlug = '';
-  setEventEditorOpen(true);
-  showToast('New event form ready. Save creates a separate event record.', 'success');
-}
-
 
 export function startNewEvent() {
-  clearEventForm();
+  fillEventForm();
+  setEventEditorOpen(true);
+  showToast('New event form ready. Save creates a separate event record.', 'success');
 }
 
 export function duplicateCurrentEvent() {
@@ -721,10 +608,9 @@ export async function saveEvent({ setActive = false } = {}) {
 
   try {
     await saveEventRecord({ ...body, setActive });
-    showToast(setActive ? 'Event saved and made live' : (eventFormMode === 'new' ? 'Draft event created' : 'Event saved'), 'success');
+    showToast(setActive ? 'Event saved and made live' : (isNewEvent ? 'Draft event created' : 'Event saved'), 'success');
     setEventEditorOpen(false);
-    clearEventForm();
-    setEventEditorOpen(false);
+    fillEventForm();
     await loadCurrentEvent();
   } catch (error) {
     showToast(`Save failed: ${error.message}`, 'error');

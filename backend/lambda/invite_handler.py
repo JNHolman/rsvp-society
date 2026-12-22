@@ -22,6 +22,7 @@ from invite_wave_schedule import MIN_EVENT_LEAD_HOURS, _event_start_utc, schedul
 
 from audit_log import log_action, ACTION_INVITE_SENT
 from member_store import normalize_phone, _table as members_table, list_members_by_status, INVITABLE_EVENT_STATES
+from store_common import read_current_event
 from sms_adapter import get_secret_string, send_sms
 from admin_shared import coerce_bool
 from invite_logic import (
@@ -485,14 +486,7 @@ def _execute_confirmed_update(body: dict, current_ev: Dict[str, Any], token: str
 
 def _get_current_event() -> Dict[str, Any]:
     try:
-        table = _events_table()
-        pointer = table.get_item(Key={"eventId": "current"}).get("Item") or {}
-        active_slug = (pointer.get("activeEventSlug") or pointer.get("eventSlug") or pointer.get("slug") or "").strip()
-        if active_slug and active_slug != "current":
-            canonical = table.get_item(Key={"eventId": active_slug}).get("Item") or {}
-            if canonical:
-                return {**canonical, "active": True, "activeEventSlug": active_slug}
-        return pointer
+        return read_current_event(_events_table())
     except Exception:
         logger.exception("_get_current_event failed")
         raise
@@ -523,7 +517,7 @@ def _resolve_active_invitable_event(expected_event_id: str) -> Dict[str, Any]:
     return {**current_ev, "eventSlug": active_slug, "eventId": active_slug}
 
 
-# ── Async blast job helpers ───────────────────────────────────────────────────
+# Async blast job helpers
 
 from invite_job_store import (
     write_job as _job_write, update_job as _job_update,

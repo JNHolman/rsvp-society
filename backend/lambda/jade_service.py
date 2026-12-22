@@ -191,14 +191,18 @@ def claude(message: str, mode: str = "general", member: dict = None, *, deps: di
     else:
         user_content = f"{event_context}\n\nMember message: {message}"
 
+    return _request_jade(user_content, api_key=api_key, system_prompt=JADE_SYSTEM_PROMPT, max_tokens=200, timeout=10)
+
+
+def _request_jade(user_content: str, *, api_key: str, system_prompt: str, max_tokens: int, timeout: int) -> str:
     payload = {
         "model": (os.getenv("CLAUDE_MODEL") or "claude-haiku-4-5-20251001").strip(),
-        "max_tokens": 200,
+        "max_tokens": max_tokens,
         "temperature": 0.6,
         "system": [
             {
                 "type": "text",
-                "text": JADE_SYSTEM_PROMPT,
+                "text": system_prompt,
                 "cache_control": {"type": "ephemeral"},
             }
         ],
@@ -215,7 +219,7 @@ def claude(message: str, mode: str = "general", member: dict = None, *, deps: di
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         out = json.loads(resp.read())
     return out["content"][0]["text"]
 
@@ -286,33 +290,7 @@ def draft_template_messages(event: dict, *, deps: dict) -> dict:
         "Return ONLY valid JSON, no markdown, no preamble:\n"
         '{"invite": "...", "dayBefore": "...", "dayOf": "..."}]'
     )
-    payload = {
-        "model": (os.getenv("CLAUDE_MODEL") or "claude-haiku-4-5-20251001").strip(),
-        "max_tokens": 500,
-        "temperature": 0.6,
-        "system": [
-            {
-                "type": "text",
-                "text": JADE_SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},
-            }
-        ],
-        "messages": [{"role": "user", "content": instruction}],
-    }
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
-        data=data,
-        headers={
-            "content-type": "application/json",
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        out = json.loads(resp.read())
-    text = out["content"][0]["text"].strip()
+    text = _request_jade(instruction, api_key=api_key, system_prompt=JADE_SYSTEM_PROMPT, max_tokens=500, timeout=15).strip()
     # Strip accidental markdown fences, then parse JSON.
     text = re.sub(r"^```(json)?|```$", "", text, flags=re.MULTILINE).strip()
     parsed = json.loads(text)

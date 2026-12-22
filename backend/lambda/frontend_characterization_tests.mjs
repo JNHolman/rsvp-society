@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { fetchAllPages } from '../../frontend/admin/api.js';
+import { state as apiState } from '../../frontend/admin/state.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const adminDir = path.resolve(here, '../../frontend/admin');
@@ -386,6 +388,185 @@ test('admin requests ignore stored API overrides and reject external destination
   assert.equal(calls.length, 1);
 });
 
+function mockPages(t, pages, savedLimit = null) {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (key) => key === 'rsvp_max_page_requests' ? savedLimit : null },
+  });
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else delete globalThis.localStorage;
+  });
+
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const index = requests.length;
+    requests.push({ url: new URL(url), options });
+    assert.ok(index < pages.length, 'unexpected extra page request');
+    const page = pages[index];
+    return page instanceof Response ? page : Response.json(page);
+  });
+  return requests;
+}
+
+const memberListPath = '/admin/members?status=APPROVED&limit=1';
+const getPageMembers = (payload) => payload.members;
+
+test('pagination follows all member cursor aliases, including across empty pages', async (t) => {
+  t.mock.property(apiState, 'adminToken', 'test-token');
+  const tokens = [
+    ['nextPageToken', 'one='],
+    ['next_page_token', 'two='],
+    ['nextToken', 'three='],
+    ['cursor', 'four='],
+  ];
+  const pages = tokens.map(([field, token], index) => ({
+    members: index % 2 === 0 ? [index] : [],
+    hasMore: true,
+    [field]: token,
+  }));
+  pages.push({ members: [4], hasMore: false });
+  const requests = mockPages(t, pages);
+
+  const startPath = `${memberListPath}&nextPageToken=start%3D`;
+  assert.deepEqual(await fetchAllPages(startPath, getPageMembers), { pages, items: [0, 2, 4] });
+  for (const [index, { url, options }] of requests.entries()) {
+    assert.equal(url.origin, 'https://api.rsvpsociety.com');
+    assert.equal(url.searchParams.get('status'), 'APPROVED');
+    assert.equal(url.searchParams.get('limit'), '1');
+    assert.equal(options.headers['x-admin-token'], 'test-token');
+    assert.equal(options.redirect, 'error');
+    const expected = index ? tokens[index - 1] : ['nextPageToken', 'start='];
+    assert.deepEqual([...url.searchParams].filter(([key]) => key !== 'status' && key !== 'limit'), [expected]);
+  }
+});
+
+test('pagination rejects a repeated token instead of returning the pages fetched so far', async (t) => {
+  const requests = mockPages(t, [
+    { members: [1], nextPageToken: 'same' },
+    { members: [2], nextPageToken: 'same' },
+  ]);
+  await assert.rejects(fetchAllPages(memberListPath, getPageMembers), {
+    code: 'PAGINATION_TOKEN_REPEATED', pagesFetched: 2,
+  });
+  assert.equal(requests.length, 2);
+});
+
+test('pagination rejects a token cycle across aliases without returning partial results', async (t) => {
+  const requests = mockPages(t, [
+    { members: [1], nextPageToken: 'first' },
+    { members: [2], nextPageToken: 'second' },
+    { members: [3], cursor: 'first' },
+  ]);
+  await assert.rejects(fetchAllPages(memberListPath, getPageMembers), {
+    code: 'PAGINATION_TOKEN_REPEATED', path: memberListPath, pagesFetched: 3,
+  });
+  assert.equal(requests.length, 3);
+});
+
+test('pagination rejects the starting cursor when echoed under a different alias', async (t) => {
+  const requests = mockPages(t, [{ members: [1], nextPageToken: 'start=' }]);
+  await assert.rejects(fetchAllPages(`${memberListPath}&cursor=start%3D`, getPageMembers), {
+    code: 'PAGINATION_TOKEN_REPEATED', pagesFetched: 1,
+  });
+  assert.equal(requests.length, 1);
+});
+
+test('pagination rejects incomplete results without a usable member cursor', async (t) => {
+  const hints = [
+    { hasMore: true },
+    { more: true },
+    { pageNumber: 1, pages: 2 },
+    { hasMore: true, nextPageToken: '  ' },
+    { token: 'unsupported' },
+    { nextCursor: 'unsupported' },
+    { lastEvaluatedKey: { phone: 'example' } },
+  ];
+  const requests = mockPages(t, hints.map((hint) => ({ members: [1], ...hint })));
+  for (const [index] of hints.entries()) {
+    await assert.rejects(fetchAllPages(memberListPath, getPageMembers), {
+      code: 'PAGINATION_INCOMPLETE', pagesFetched: 1,
+    });
+    assert.equal(requests.length, index + 1);
+  }
+});
+
+test('pagination rejects malformed successful responses after a valid page', async (t) => {
+  const malformed = [
+    new Response('<html>bad gateway</html>'),
+    new Response(null, { status: 204 }),
+    Response.json(null),
+    Response.json('not a collection'),
+  ];
+  const first = { members: [1], nextPageToken: 'next' };
+  const requests = mockPages(t, malformed.flatMap((page) => [first, page]));
+
+  for (const [index] of malformed.entries()) {
+    await assert.rejects(fetchAllPages(memberListPath, getPageMembers), /Malformed API response/);
+    assert.equal(requests.length, (index + 1) * 2);
+  }
+});
+
+test('pagination rejects a missing or non-array member collection before fetching another page', async (t) => {
+  const invalidCollections = [{}, { members: null }, { members: false }, { members: {} }, { members: 'invalid' }];
+  const pages = invalidCollections.map((collection) => ({ ...collection, nextPageToken: 'next' }));
+  const requests = mockPages(t, pages);
+
+  for (const [index] of pages.entries()) {
+    await assert.rejects(fetchAllPages(memberListPath, getPageMembers), {
+      code: 'PAGINATION_INCOMPLETE', pagesFetched: 1,
+    });
+    assert.equal(requests.length, index + 1);
+  }
+});
+
+test('pagination accepts empty event collections and rejects a missing event collection', async (t) => {
+  const source = fs.readFileSync(path.join(adminDir, 'analytics.js'), 'utf8');
+  const extractEvents = loadFunction(source, 'normalizeEventList');
+  const pages = [{ events: [], nextPageToken: 'next' }, [], {}];
+  const requests = mockPages(t, pages);
+
+  assert.deepEqual(await fetchAllPages('/admin/events', extractEvents), {
+    pages: pages.slice(0, 2), items: [],
+  });
+  await assert.rejects(fetchAllPages('/admin/events', extractEvents), {
+    code: 'PAGINATION_INCOMPLETE', pagesFetched: 1,
+  });
+  assert.equal(requests.length, 3);
+});
+
+test('pagination preserves the HTTP status when a failed request has no JSON body', async (t) => {
+  mockPages(t, [new Response('upstream unavailable', { status: 503 })]);
+  await assert.rejects(fetchAllPages(memberListPath, getPageMembers), {
+    status: 503, message: 'Request failed (503)',
+  });
+});
+
+test('pagination defaults to 250 requests when no valid limit is set', async (t) => {
+  const pages = Array.from({ length: 250 }, (_, index) => ({ members: [], nextPageToken: String(index) }));
+  const requests = mockPages(t, pages, 'invalid');
+  await assert.rejects(fetchAllPages(memberListPath, getPageMembers), {
+    code: 'PAGINATION_LIMIT_REACHED', pagesFetched: 250,
+  });
+  assert.equal(requests.length, 250);
+});
+
+test('pagination enforces the saved limit but succeeds on a terminal page at the explicit limit', async (t) => {
+  const first = { members: [1], nextPageToken: 'continue' };
+  const last = { members: [2], hasMore: false };
+  const requests = mockPages(t, [first, first, last], '1');
+
+  await assert.rejects(fetchAllPages(memberListPath, getPageMembers), {
+    code: 'PAGINATION_LIMIT_REACHED', path: memberListPath, pagesFetched: 1,
+  });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(await fetchAllPages(memberListPath, getPageMembers, { maxPages: 2 }), {
+    pages: [first, last], items: [1, 2],
+  });
+  assert.equal(requests.length, 3);
+});
+
 test('check-in preserves the nonmember guest star', () => {
   const source = fs.readFileSync(path.join(adminDir, 'checkin.js'), 'utf8');
   const node = (tag, options) => ({ tag, ...options, children: [], appendChild(child) { this.children.push(child); } });
@@ -393,4 +574,76 @@ test('check-in preserves the nonmember guest star', () => {
   const guest = { phone: '+15025550123', plusOneName: 'Guest Name' };
   assert.equal(render({ ...guest, plusOneIsMember: false }).children[0].children[0].attrs.title, 'Not a member');
   assert.equal(render({ ...guest, plusOneIsMember: true }).children[0].children.length, 0);
+});
+
+function mockAdminDom(t) {
+  const node = () => ({
+    children: [], value: '', classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, scrollIntoView() {},
+    appendChild(child) { this.children.push(child); },
+    replaceChildren(...children) { this.children = children; },
+  });
+  const elements = Object.fromEntries([...adminIndexSource.matchAll(/id="([^"]+)"/g)].map(([, id]) => [id, node()]));
+  globalThis.document = { getElementById: id => elements[id], createElement: node, createDocumentFragment: node };
+  globalThis.window = { addEventListener() {}, setTimeout() {} };
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  return elements;
+}
+
+test('event editor distinguishes new and saved defaults and resets archived controls', async (t) => {
+  const el = mockAdminDom(t);
+  t.mock.property(apiState, 'currentEvent', null);
+  const archived = { eventSlug: 'old', event_status: 'ARCHIVED', revealVenue: true,
+    reminderTiming: 'both', reminder_template: 'Reminder', jadeNotes: 'Notes' };
+  const requests = mockPages(t, [{ ok: true, event: archived }, { events: [] },
+    { ok: true, event: { eventSlug: 'next', expectedShowRate: 0.735 } }, { events: [] }]);
+  const { loadCurrentEvent, startNewEvent } = await import('../../frontend/admin/event.js');
+  await loadCurrentEvent();
+  assert.equal(String(el['ev-show-rate'].value), '60');
+  assert.equal(el['event-save-btn'].disabled, true);
+  assert.equal(el['ev-venue-mode'].value, 'confirmation');
+  assert.equal(el['ev-jade-notes'].value, 'Notes');
+  assert.equal(el['jade-day-of-preview'].value, 'Reminder');
+  startNewEvent();
+  assert.equal(el['ev-show-rate'].value, '');
+  assert.equal(el['ev-status'].value, 'DRAFT');
+  assert.equal(el['event-save-btn'].disabled, false);
+  assert.equal(el['event-save-active-btn'].disabled, false);
+  assert.equal(el['ev-venue-mode'].value, '48_hours');
+  assert.equal(el['ev-remind-day-before-time'].disabled, true);
+  assert.equal(el['ev-remind-day-of'].checked, false);
+  assert.equal(el['jade-preview-panel'].hidden, true);
+  assert.equal(el['jade-day-of-preview'].value, '');
+  await loadCurrentEvent();
+  assert.equal(String(el['ev-show-rate'].value), '74');
+  assert.equal(apiState.currentEvent.eventSlug, 'next');
+  assert.equal(requests.filter(r => r.url.pathname === '/admin/events').length, 2);
+});
+
+test('event analytics preserves zero rates, legacy counts, rounding and pending attendance', async (t) => {
+  const el = mockAdminDom(t);
+  const { loadEventAnalytics } = await import('../../frontend/admin/analytics.js');
+  const totals = { invited: 6, confirmed: 4, expected_headcount: 0, checked_in_headcount: 0,
+    attended: 2, no_show_headcount: 0, no_show: 1, no_response: 1 };
+  const by_gender = { F: { invited: 2 }, M: { invited: 1 }, O: { invited: 3 } };
+  const rates = { confirm_rate: 0, show_rate: 0, no_show_rate: 12.5 };
+  mockPages(t, [
+    { totals, rates, by_gender }, { totals },
+    { totals: { ...totals, expected_headcount: 3 } }, { totals, rates, attendanceSettled: false },
+  ].map(analytics => ({ event: { eventSlug: 'gala' }, analytics })));
+  const texts = (cls, root = el['event-analytics-body']) => [
+    ...(root.className?.split(' ').includes(cls) ? [root.textContent] : []),
+    ...root.children.flatMap(child => texts(cls, child)),
+  ];
+  await loadEventAnalytics('gala');
+  assert.deepEqual(texts('funnel-value'), ['6', '4', '4', '2', '1']);
+  assert.deepEqual(texts('analytics-rate-value'), ['0%', '0%', '17%', '13%']);
+  assert.deepEqual(texts('analytics-stat-value'), ['2 · 33%', '1 · 17%', '3', '0 · 0%', '0 · 0%', '0']);
+  await loadEventAnalytics('gala');
+  assert.deepEqual(texts('analytics-rate-value'), ['67%', '0%', '17%', '0%']);
+  await loadEventAnalytics('gala');
+  assert.deepEqual(texts('analytics-rate-value'), ['67%', '67%', '17%', '33%']);
+  await loadEventAnalytics('gala');
+  assert.deepEqual(texts('analytics-rate-value'), ['0%', 'Pending', '17%', 'Pending']);
+  assert.deepEqual(texts('funnel-rate'), ['', '0%', '', 'Pending', 'Pending']);
 });

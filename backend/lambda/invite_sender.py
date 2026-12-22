@@ -119,7 +119,7 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
     """Core blast execution — extracted from handle_send for async use."""
     event_id   = (body.get("eventId") or "").strip()
 
-    # ── Guard: active event must match submitted eventId before sending ───────
+    # Guard: active event must match submitted eventId before sending
     try:
         current_ev = _resolve_active_invitable_event(event_id)
     except ValueError:
@@ -127,7 +127,6 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
     except Exception:
         logger.exception("invite: failed to check event state before blast event=%s", event_id)
         raise ValueError("Could not verify event state — blast aborted")
-    # ─────────────────────────────────────────────────────────────────────────
 
     if coerce_bool(body.get("confirmedUpdate", False)):
         _execute_confirmed_update(body, current_ev, token, job_id)

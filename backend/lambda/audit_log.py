@@ -30,7 +30,7 @@ import boto3
 logger = logging.getLogger()
 _DDB = boto3.resource("dynamodb")
 
-# ── Action constants ──────────────────────────────────────────────────────────
+# Action constants
 ACTION_MEMBER_APPROVED   = "MEMBER_APPROVED"
 ACTION_MEMBER_DENIED     = "MEMBER_DENIED"
 ACTION_MEMBER_PENDING    = "MEMBER_RESTORED_PENDING"

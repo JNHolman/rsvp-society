@@ -1,8 +1,8 @@
 import re
 
-# ── Intent classification ─────────────────────────────────────────────────────
+# Intent classification
 
-# ── Robust confirm/decline intent detection ──────────────────────────────────
+# Robust confirm/decline intent detection
 # Exact set membership missed natural phrasing ("yes!", "Yes I'm in!", "count me in!",
 # "can't make it"). RSVP state transitions are deterministic and must never leak to
 # Claude, so detection has to catch how people actually text — punctuation-tolerant,

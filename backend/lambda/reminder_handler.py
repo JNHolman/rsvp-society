@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from botocore.exceptions import ClientError
 from boto3.dynamodb.conditions import Key as DKey
+from store_common import read_current_event
 from sms_adapter import send_sms, get_secret_string
 from admin_shared import coerce_bool, normalize_event_date, normalize_event_time, resolve_event_slug
 from audit_log import log_action, ACTION_REMINDER_SENT
@@ -41,14 +42,7 @@ def _members_table():
 
 def _get_current_event() -> dict:
     try:
-        table = _events_table()
-        pointer = table.get_item(Key={"eventId": "current"}).get("Item") or {}
-        active_slug = (pointer.get("activeEventSlug") or pointer.get("eventSlug") or pointer.get("slug") or "").strip()
-        if active_slug and active_slug != "current":
-            canonical = table.get_item(Key={"eventId": active_slug}).get("Item") or {}
-            if canonical:
-                return {**canonical, "active": True, "activeEventSlug": active_slug}
-        return pointer
+        return read_current_event(_events_table())
     except Exception:
         logger.exception("reminder_handler: failed to resolve current event")
         return {}
@@ -769,7 +763,7 @@ def handler(event, context):
                 "body": json.dumps({"ok": True, **result}),
             }
 
-        # ── Scheduled trigger ─────────────────────────────────────────────────
+        # Scheduled trigger
         current_event = _get_current_event()
         if not current_event:
             logger.info("reminder_handler: no current event — skipping")

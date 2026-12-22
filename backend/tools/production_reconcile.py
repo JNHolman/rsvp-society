@@ -121,18 +121,14 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
     member_by_phone = {str(x.get("phone") or ""): x for x in members if x.get("phone")}
     event_by_id = {str(x.get("eventId") or ""): x for x in events if x.get("eventId")}
     canonical_events = [x for x in events if str(x.get("eventId") or "") != "current"]
-    invite_by_key = {
-        (str(x.get("eventId") or ""), str(x.get("phone") or "")): x
-        for x in invites if x.get("eventId") and x.get("phone")
-    }
-    checkin_by_key = {
-        (str(x.get("eventId") or ""), str(x.get("phone") or "")): x
+    checkin_keys = {
+        (str(x["eventId"]), str(x["phone"]))
         for x in checkins if x.get("eventId") and x.get("phone")
     }
-    job_by_id = {str(x.get("jobId") or ""): x for x in jobs if x.get("jobId")}
+    job_ids = {str(x["jobId"]) for x in jobs if x.get("jobId")}
 
     # Members: consent/status invariants and suspicious duplicate identities.
-    identity_groups: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    identity_groups: dict[tuple[str, str, str], set[str]] = defaultdict(set)
     for m in members:
         phone = str(m.get("phone") or "")
         ref = _phone_ref(phone)
@@ -140,10 +136,11 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
         if status and status not in MEMBER_STATUSES:
             findings.append(_finding("ERROR", "MEMBER_INVALID_STATUS", ref,
                                      "Member has an unsupported status.", status=status))
-        if _truthy(m.get("optOut")) and _truthy(m.get("smsOptIn")):
+        opted_out = _truthy(m.get("optOut"))
+        if opted_out and _truthy(m.get("smsOptIn")):
             findings.append(_finding("ERROR", "MEMBER_CONSENT_CONFLICT", ref,
                                      "Member is simultaneously opted out and SMS opted in."))
-        if _truthy(m.get("optOut")) and not m.get("optOutAt"):
+        if opted_out and not m.get("optOutAt"):
             findings.append(_finding("WARN", "MEMBER_OPTOUT_MISSING_TIMESTAMP", ref,
                                      "Opted-out member has no optOutAt timestamp."))
         if status == "PENDING":
@@ -156,15 +153,15 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
         last = str(m.get("lastName") or "").strip().casefold()
         zip_code = str(m.get("zipCode") or "").strip()
         if first and last:
-            identity_groups[(first, last, zip_code)].append(phone)
+            identity_groups[(first, last, zip_code)].add(phone)
 
     for (first, last, zip_code), phones in identity_groups.items():
-        unique = sorted({p for p in phones if p})
-        if len(unique) > 1:
+        phones.discard("")
+        if len(phones) > 1:
             findings.append(_finding(
                 "WARN", "MEMBER_POSSIBLE_DUPLICATE_IDENTITY", f"identity:{first[:1]}*** {last[:1]}***",
                 "Multiple phone records share the same normalized first/last name and ZIP.",
-                zipCode=zip_code or "Unknown", phones=[_phone_ref(p) for p in unique], count=len(unique),
+                zipCode=zip_code or "Unknown", phones=[_phone_ref(p) for p in sorted(phones)], count=len(phones),
             ))
 
     # Event topology: one canonical LIVE/active event and a coherent current pointer.
@@ -222,18 +219,22 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
             continue
         status = str(member.get("status") or "").upper()
         expiry = _parse_time(member.get("pendingExpiresAt"))
-        approval_expired = False
+        member_expired = bool(expiry and expiry <= now)
+        expires_at = p.get("expiresAt")
         try:
-            approval_expired = bool(p.get("expiresAt") and int(p.get("expiresAt")) <= int(now.timestamp()))
+            approval_expired = bool(expires_at and int(expires_at) <= int(now.timestamp()))
         except (TypeError, ValueError):
             approval_expired = False
-        if status != "PENDING" or (expiry and expiry <= now) or approval_expired:
+        if status != "PENDING" or member_expired or approval_expired:
             findings.append(_finding("ERROR", "APPROVAL_STALE", ref,
                                      "Pending approval exists for a member who is no longer reviewable or the approval itself has expired.",
-                                     memberStatus=status, memberExpired=bool(expiry and expiry <= now),
+                                     memberStatus=status, memberExpired=member_expired,
                                      approvalExpired=approval_expired))
 
     # Invite/check-in/attendance consistency and finalized-event settlement.
+    invite_by_key = {}
+    unresolved_confirmed: dict[str, list[str]] = defaultdict(list)
+    unresolved_guests: dict[str, list[str]] = defaultdict(list)
     invite_counts_by_phone: dict[str, Counter] = defaultdict(Counter)
     confirmed_heads_by_event: Counter = Counter()
     delivered_by_event: Counter = Counter()
@@ -244,21 +245,21 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
         event_id = str(inv.get("eventId") or "")
         phone = str(inv.get("phone") or "")
         status = str(inv.get("status") or "").upper()
-        ref = f"{_event_ref(event_id)}/{_phone_ref(phone)}"
+        phone_ref = _phone_ref(phone)
+        ref = f"{_event_ref(event_id)}/{phone_ref}"
+        plus_name = str(inv.get("plusOneName") or "").strip()
+        if event_id and phone:
+            invite_by_key[event_id, phone] = inv
         if status and status not in INVITE_STATUSES:
             findings.append(_finding("ERROR", "INVITE_INVALID_STATUS", ref,
                                      "Invite has an unsupported status.", status=status))
         if status not in {"FAILED", "DELETED", ""}:
-            invite_counts_by_phone[phone]["invited"] += 1
+            invite_counts_by_phone[phone]["invitedCount"] += 1
         if status in CONFIRMED_FAMILY:
-            invite_counts_by_phone[phone]["confirmed"] += 1
+            invite_counts_by_phone[phone]["confirmedCount"] += 1
             confirmed_heads_by_event[event_id] += 1
-            if str(inv.get("plusOneName") or "").strip():
+            if plus_name:
                 confirmed_heads_by_event[event_id] += 1
-        if status == "ATTENDED":
-            invite_counts_by_phone[phone]["attended"] += 1
-        if status == "NO_SHOW":
-            invite_counts_by_phone[phone]["no_show"] += 1
         if inv.get("deliveredAt"):
             delivered_by_event[event_id] += 1
 
@@ -268,28 +269,33 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
                                      "Invite references a phone with no member record."))
 
         if status == "ATTENDED":
+            invite_counts_by_phone[phone]["attendedCount"] += 1
             if not inv.get("attendedAt"):
                 findings.append(_finding("ERROR", "ATTENDED_MISSING_TIMESTAMP", ref,
                                          "ATTENDED invite is missing attendedAt."))
             attended_at = _parse_time(inv.get("attendedAt"))
             checkin_should_exist = not attended_at or (now - attended_at.astimezone(timezone.utc)).total_seconds() <= 91 * 86400
-            if checkin_should_exist and (event_id, phone) not in checkin_by_key:
+            if checkin_should_exist and (event_id, phone) not in checkin_keys:
                 findings.append(_finding("ERROR", "ATTENDED_MISSING_CHECKIN", ref,
                                          "Recent ATTENDED invite has no corresponding check-in row."))
             if inv.get("noShowAt"):
                 findings.append(_finding("ERROR", "ATTENDED_HAS_NOSHOW_TIMESTAMP", ref,
                                          "ATTENDED invite still has noShowAt."))
-        if status == "NO_SHOW":
+        elif status == "NO_SHOW":
+            invite_counts_by_phone[phone]["noShowCount"] += 1
             if not inv.get("noShowAt"):
                 findings.append(_finding("ERROR", "NOSHOW_MISSING_TIMESTAMP", ref,
                                          "NO_SHOW invite is missing noShowAt."))
-            if inv.get("attendedAt") or (event_id, phone) in checkin_by_key:
+            if inv.get("attendedAt") or (event_id, phone) in checkin_keys:
                 findings.append(_finding("ERROR", "NOSHOW_ATTENDANCE_CONTRADICTION", ref,
                                          "NO_SHOW invite also has attendance evidence."))
+        elif status == "CONFIRMED":
+            unresolved_confirmed[event_id].append(ref)
 
-        plus_name = str(inv.get("plusOneName") or "").strip()
         plus_attended = bool(inv.get("plusOneAttendedAt"))
         plus_noshow = bool(inv.get("plusOneNoShowAt"))
+        if plus_name and not plus_attended and not plus_noshow:
+            unresolved_guests[event_id].append(ref)
         if plus_attended and plus_noshow:
             findings.append(_finding("ERROR", "PLUS_ONE_ATTENDANCE_CONTRADICTION", ref,
                                      "+1 is marked both attended and no-show."))
@@ -299,18 +305,25 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
         plus_checkin_key = (event_id, f"PLUSONE#{phone}")
         plus_attended_at = _parse_time(inv.get("plusOneAttendedAt"))
         plus_checkin_should_exist = not plus_attended_at or (now - plus_attended_at.astimezone(timezone.utc)).total_seconds() <= 91 * 86400
-        if plus_attended and plus_checkin_should_exist and plus_checkin_key not in checkin_by_key:
+        if plus_attended and plus_checkin_should_exist and plus_checkin_key not in checkin_keys:
             findings.append(_finding("ERROR", "PLUS_ONE_ATTENDED_MISSING_CHECKIN", ref,
                                      "Recent +1 attendance has no +1 check-in row."))
-        if plus_noshow and plus_checkin_key in checkin_by_key:
+        if plus_noshow and plus_checkin_key in checkin_keys:
             findings.append(_finding("ERROR", "PLUS_ONE_NOSHOW_HAS_CHECKIN", ref,
                                      "+1 is no-show but a +1 check-in row exists."))
 
         job_id = str(inv.get("jobId") or "").strip()
-        if job_id:
-            invites_by_job[job_id] += 1
-            if inv.get("smsSendStatus") == "SENT" or inv.get("quoMessageId"):
-                sms_sent_by_job[job_id] += 1
+        if not job_id:
+            continue
+        invites_by_job[job_id] += 1
+        if inv.get("smsSendStatus") == "SENT" or inv.get("quoMessageId"):
+            sms_sent_by_job[job_id] += 1
+        if job_id not in job_ids:
+            created = _parse_time(inv.get("invitedAt") or inv.get("createdAt"))
+            if created and (now - created.astimezone(timezone.utc)).total_seconds() <= 31 * 86400:
+                findings.append(_finding("WARN", "RECENT_INVITE_JOB_MISSING", _job_ref(job_id),
+                                         "Recent invite row references an invite job that is missing before normal job TTL.",
+                                         eventId=event_id, phone=phone_ref))
 
     # Check-in rows should point back to coherent invites.
     for chk in checkins:
@@ -337,33 +350,14 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
                                          "Member check-in exists but invite is not ATTENDED.",
                                          inviteStatus=str(inv.get("status") or "")))
 
-    # Finalized events must have no unresolved confirmed attendees/+1s.
-    for e in canonical_events:
-        if not _truthy(e.get("attendanceFinalized")):
-            continue
-        event_id = str(e.get("eventId") or "")
-        for inv in invites:
-            if str(inv.get("eventId") or "") != event_id:
-                continue
-            status = str(inv.get("status") or "").upper()
-            phone = str(inv.get("phone") or "")
-            ref = f"{_event_ref(event_id)}/{_phone_ref(phone)}"
-            if status == "CONFIRMED":
-                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_CONFIRMED", ref,
-                                         "Attendance-finalized event still has a CONFIRMED invite."))
-            if str(inv.get("plusOneName") or "").strip() and not inv.get("plusOneAttendedAt") and not inv.get("plusOneNoShowAt"):
-                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_PLUS_ONE", ref,
-                                         "Attendance-finalized event still has an unsettled +1."))
-
     # Stored counters are derived data: drift is a reconciliation warning, not automatic corruption.
     for phone, expected in invite_counts_by_phone.items():
         member = member_by_phone.get(phone)
         if not member:
             continue
-        for field, key in (("invitedCount", "invited"), ("confirmedCount", "confirmed"),
-                           ("attendedCount", "attended"), ("noShowCount", "no_show")):
-            actual = _int(member.get(field), 0)
-            wanted = int(expected[key])
+        for field in ("invitedCount", "confirmedCount", "attendedCount", "noShowCount"):
+            actual = _int(member.get(field))
+            wanted = expected[field]
             if actual < wanted:
                 findings.append(_finding("WARN", "MEMBER_COUNTER_UNDERCOUNT", _phone_ref(phone),
                                          "Member lifetime counter is lower than surviving invite history; hard-deleted history can explain overcounts, not undercounts.",
@@ -371,6 +365,13 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
 
     for e in canonical_events:
         event_id = str(e.get("eventId") or "")
+        if _truthy(e.get("attendanceFinalized")):
+            for ref in unresolved_confirmed.get(event_id, ()):
+                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_CONFIRMED", ref,
+                                         "Attendance-finalized event still has a CONFIRMED invite."))
+            for ref in unresolved_guests.get(event_id, ()):
+                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_PLUS_ONE", ref,
+                                         "Attendance-finalized event still has an unsettled +1."))
         if "confirmedHeadcount" in e:
             actual = _int(e.get("confirmedHeadcount"), 0)
             wanted = int(confirmed_heads_by_event[event_id])
@@ -413,17 +414,6 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
             findings.append(_finding("ERROR", "INVITE_JOB_SMS_UNDERCOUNT", _job_ref(job_id),
                                      "Job smsSent is lower than invite rows carrying send evidence.",
                                      stored=sent, survivingSentRows=int(sms_sent_by_job[job_id])))
-
-    # Recent invite rows should still have their job; old job records TTL after 30 days.
-    for inv in invites:
-        job_id = str(inv.get("jobId") or "").strip()
-        if not job_id or job_id in job_by_id:
-            continue
-        created = _parse_time(inv.get("invitedAt") or inv.get("createdAt"))
-        if created and (now - created.astimezone(timezone.utc)).total_seconds() <= 31 * 86400:
-            findings.append(_finding("WARN", "RECENT_INVITE_JOB_MISSING", _job_ref(job_id),
-                                     "Recent invite row references an invite job that is missing before normal job TTL.",
-                                     eventId=str(inv.get("eventId") or ""), phone=_phone_ref(inv.get("phone"))))
 
     severity_order = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(key=lambda f: (severity_order.get(f.severity, 9), f.code, f.entity))

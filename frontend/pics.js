@@ -1,4 +1,4 @@
-// ── CONFIG ──
+// CONFIG
 // Update CLOUDFRONT_BASE after terraform apply creates the distribution.
 // Run: terraform output pics_cloudfront_url
 // Then replace the placeholder below.
@@ -17,12 +17,12 @@ const PHOTO_MANIFEST = [
   // { folder: '2026-03-march', files: ['001.jpg', '002.jpg', '003.jpg'] },
 ];
 
-// ── State ──
+// State
 let currentFolder = null;
 let lightboxPhotos = [];
 let lightboxIndex = 0;
 
-// ── Init ──
+// Init
 function init() {
   const nav = document.getElementById('folder-nav');
 
@@ -86,7 +86,7 @@ function loadFolder(folderId, btn) {
   container.appendChild(grid);
 }
 
-// ── Lightbox ──
+// Lightbox
 function openLightbox(index) {
   lightboxIndex = index;
   document.getElementById('lightbox-img').src = lightboxPhotos[index];

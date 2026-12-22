@@ -118,7 +118,7 @@ def _enrich_members_with_current_invite(members: list[dict], event_id: str = "")
     return enriched
 
 
-# ── GET /admin/members/confirmed ──────────────────────────────────────────────
+# GET /admin/members/confirmed
 
 def get_confirmed(event: dict, headers: dict, token: str) -> dict:
     ddb = boto3.resource("dynamodb")
@@ -215,7 +215,7 @@ def get_confirmed(event: dict, headers: dict, token: str) -> dict:
     return resp(headers, 200, {"ok": True, "members": members_out})
 
 
-# ── GET /admin/members ────────────────────────────────────────────────────────
+# GET /admin/members
 
 def _query_limit(qs: dict, default: int = 50, maximum: int = 200) -> int:
     try:
@@ -361,7 +361,7 @@ def get_member_history(event: dict, headers: dict, token: str) -> dict:
     return resp(headers, 200, {"ok": True, "phone": phone, "history": history, "total": len(history)})
 
 
-# ── DELETE /admin/members ─────────────────────────────────────────────────────
+# DELETE /admin/members
 # Soft-delete: wipes PII, sets status=DELETED. Tombstones all invite
 # records for this member so they are excluded from future blasts and
 # analytics. Checkin records are left intact as attendance history.
@@ -503,7 +503,7 @@ def _clear_pending_approvals_for_member(phone: str) -> None:
 
 
 
-# ── POST /admin/members/status ────────────────────────────────────────────────
+# POST /admin/members/status
 
 def set_member_status(event: dict, headers: dict, token: str) -> dict:
     data = get_body(event)
@@ -573,7 +573,7 @@ def set_member_status(event: dict, headers: dict, token: str) -> dict:
     return resp(headers, 200, {"ok": True})
 
 
-# ── POST /admin/members/gender ────────────────────────────────────────────────
+# POST /admin/members/gender
 
 def set_member_gender(event: dict, headers: dict, token: str) -> dict:
     data = get_body(event)
@@ -591,7 +591,7 @@ def set_member_gender(event: dict, headers: dict, token: str) -> dict:
     return resp(headers, 200, {"ok": True})
 
 
-# ── POST /admin/members/tier ──────────────────────────────────────────────────
+# POST /admin/members/tier
 
 def set_member_tier(event: dict, headers: dict, token: str) -> dict:
     data = get_body(event)
@@ -613,7 +613,7 @@ def set_member_tier(event: dict, headers: dict, token: str) -> dict:
     return resp(headers, 200, {"ok": True})
 
 
-# ── POST /admin/members/attendance ────────────────────────────────────────────
+# POST /admin/members/attendance
 
 
 def _record_plus_one_attendance(event_id: str, sponsor_phone_raw: str, attended: bool) -> dict:
@@ -790,7 +790,7 @@ def record_member_attendance(event: dict, headers: dict, token: str) -> dict:
     return resp(headers, 200, {"ok": True, "result": code})
 
 
-# ── POST /admin/members/import ────────────────────────────────────────────────
+# POST /admin/members/import
 
 def _batch_get_existing(members_t, phones: list) -> dict:
     """Fetch existing member records in bounded batches.
@@ -953,51 +953,40 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
                 skipped += 1
                 continue
             first_name = (row.get("firstName") or row.get("name") or "").strip() or "Unknown"
-            last_name = (row.get("lastName") or "").strip() or None
-            email = (row.get("email") or "").strip() or None
-            instagram = (row.get("instagram") or "").strip() or None
-            tags = (row.get("tags") or "").strip() or None
+            previous = existing or {}
+            opted_out = coerce_bool(previous.get("optOut"))
+            source = normalize_import_source(previous.get("source") or "")
+            row_source = normalize_import_source(row.get("source") or "")
+            if source in ("", "csv"):
+                source = row_source or request_source
+            fields = {
+                "name": first_name[:120],
+                "source": source[:40],
+                "lastSeenAt": now,
+                "submittedAt": now,
+            }
+            for field, limit in (("lastName", 120), ("email", 200), ("instagram", 80), ("tags", 200)):
+                value = (row.get(field) or "").strip()
+                if value:
+                    fields[field] = value[:limit]
 
-            if "smsOptIn" in row and row.get("smsOptIn") is not None:
+            if existing is None or consent_confirmed:
                 raw_opt_in = row.get("smsOptIn")
                 if isinstance(raw_opt_in, str):
-                    row_sms_opt_in = raw_opt_in.strip().lower() not in ("false", "0", "no", "n", "")
-                else:
-                    row_sms_opt_in = bool(raw_opt_in)
-            else:
-                row_sms_opt_in = None
-
-            # Imported contacts are not silently opted in. A file-level admin
-            # attestation may record consent for new rows; existing recorded
-            # consent remains unchanged when this import does not attest.
-            if consent_confirmed:
-                requested_sms_opt_in = row_sms_opt_in if row_sms_opt_in is not None else True
-            elif existing is not None and "smsOptIn" in existing:
-                requested_sms_opt_in = coerce_bool(existing.get("smsOptIn"))
-            else:
-                requested_sms_opt_in = False
-
-            # Import never overrides a recorded STOP, even when consent is attested.
-            sms_opt_in = False if existing and coerce_bool(existing.get("optOut")) else requested_sms_opt_in
-
-            existing_source = normalize_import_source((existing or {}).get("source") or "")
-            row_source = normalize_import_source(row.get("source") or "")
-            requested_source = row_source or request_source
-            if existing_source and existing_source != "csv":
-                source_val = existing_source
-            else:
-                source_val = requested_source or existing_source or "csv"
+                    raw_opt_in = raw_opt_in.strip().lower() not in ("false", "0", "no", "n", "")
+                fields["smsOptIn"] = consent_confirmed and not opted_out and (raw_opt_in is None or bool(raw_opt_in))
+                if fields["smsOptIn"]:
+                    if not previous.get("smsOptInAt"):
+                        fields["smsOptInAt"] = now
+                    fields["smsOptInConfirmedAt"] = now
+                    fields["smsOptInConfirmationSource"] = "csv_import_attestation"
 
             if existing is None:
                 item = {
+                    **fields,
                     "phone": phone_e164,
-                    "name": first_name[:120],
-                    "source": (source_val or "csv")[:40],
-                    "lastSeenAt": now,
-                    "submittedAt": now,
                     "createdAt": now,
-                    "smsOptIn": sms_opt_in,
-                    "status": import_status if import_status == "APPROVED" else "PENDING",
+                    "status": import_status,
                     "zipCode": row["zipCode"],
                     "city": row["city"],
                     "state": row["state"],
@@ -1006,31 +995,12 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
                     "locationSource": row.get("locationSource") or "zip",
                     "market": str(row.get("market") or row.get("city") or "").strip(),
                 }
-                if sms_opt_in:
-                    item["smsOptInAt"] = now
-                    item["smsOptInConfirmedAt"] = now
-                    item["smsOptInConfirmationSource"] = "csv_import_attestation"
-                if last_name:
-                    item["lastName"] = last_name[:120]
                 if import_status == "PENDING":
                     item["pendingExpiresAt"] = _pending_expiry_iso(now)
                     item["pendingExpiresAtEpoch"] = _pending_expiry_epoch(now)
-                if email:
-                    item["email"] = email[:200]
-                if tags:
-                    item["tags"] = tags[:200]
-                if instagram:
-                    item["instagram"] = instagram[:80]
                 new_items.append((idx, phone_e164, item))
                 continue
 
-            fields = {
-                "name": first_name[:120],
-                "source": (source_val or "csv")[:40],
-                "lastSeenAt": now,
-                "submittedAt": now,
-                "smsOptIn": sms_opt_in,
-            }
             if row.get("market") and not existing.get("market"):
                 fields["market"] = str(row["market"]).strip()
                 fields["marketSource"] = "manual"
@@ -1039,25 +1009,8 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
                 for field in location_fields:
                     if existing.get(field) in (None, ""):
                         fields[field] = (row.get("locationSource") or "zip") if field == "locationSource" else row[field]
-            if import_status == "APPROVED" and not coerce_bool(existing.get("optOut")):
+            if import_status == "APPROVED" and not opted_out:
                 fields["status"] = "APPROVED"
-            if not consent_confirmed:
-                # A profile import is not a new consent action and must not
-                # overwrite consent state or provenance from the original signup.
-                fields.pop("smsOptIn")
-            if consent_confirmed and sms_opt_in:
-                if not existing.get("smsOptInAt"):
-                    fields["smsOptInAt"] = now
-                fields["smsOptInConfirmedAt"] = now
-                fields["smsOptInConfirmationSource"] = "csv_import_attestation"
-            if last_name:
-                fields["lastName"] = last_name[:120]
-            if email:
-                fields["email"] = email[:200]
-            if tags:
-                fields["tags"] = tags[:200]
-            if instagram:
-                fields["instagram"] = instagram[:80]
             existing_updates.append((idx, phone_e164, fields, existing))
         except Exception as row_err:
             logger.error("import row %d failed: %s", idx, row_err)
@@ -1140,7 +1093,7 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
     })
 
 
-# ── GET /admin/members/search ─────────────────────────────────────────────────
+# GET /admin/members/search
 
 def search_members_route(event: dict, headers: dict, token: str) -> dict:
     qs = get_query(event)

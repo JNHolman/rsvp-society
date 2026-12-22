@@ -1,5 +1,4 @@
 import { apiJson } from './api.js';
-import { closeDrawer } from './drawer.js';
 import { ROUTES } from './constants.js';
 import { setMembers, state } from './state.js';
 import {
@@ -567,7 +566,6 @@ export async function openMemberDetail(phone) {
   danger.appendChild(dangerBody);
   body.appendChild(danger);
 
-  // Centered modal in the middle of the screen (was a side drawer pinned to the edge).
   openModal({
     kicker: 'Member Profile',
     title: fullName,
@@ -694,7 +692,6 @@ export async function deleteMember(phone) {
       renderMembers(state.filteredMembers, state.currentPage);
       await reconcileStats([state.currentStatus]);
       closeModal();
-      closeDrawer();
       showToast('Member deleted', 'success');
     } catch (error) {
       confirm.disabled = false;

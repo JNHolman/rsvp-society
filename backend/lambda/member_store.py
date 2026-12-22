@@ -44,7 +44,7 @@ def _safe_limit(value: int, *, default: int = 50, maximum: int = 200) -> int:
         parsed = default
     return max(1, min(maximum, parsed))
 
-# ── Runtime state constants ─────────────────────────────────────────────────
+# Runtime state constants
 # States excluded from analytics invite counts
 ANALYTICS_EXCLUDE_STATUSES = frozenset({"FAILED", "DELETED"})
 
@@ -79,7 +79,7 @@ JADE_IN_WAVE_STATUSES = frozenset({"INVITED", "CONFIRMED", "ATTENDED"})
 
 
 
-# ── Attendance finalization: grace window + no-show settling ──────────────────
+# Attendance finalization: grace window + no-show settling
 # A confirmed guest is NOT a no-show just because they have not checked in yet.
 # No-show is only real once attendance is settled, which happens when either:
 #   (a) the admin hits "Close Event" on the check-in page (explicit, immediate), or

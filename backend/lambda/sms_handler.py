@@ -24,6 +24,7 @@ from member_store import (
     JADE_IN_WAVE_STATUSES,
     CONFIRMABLE_EVENT_STATES,
 )
+from store_common import read_current_event
 from sms_adapter import get_secret_string, send_sms, get_host_phones
 from admin_shared import coerce_bool
 from invite_capacity import transition_confirmed_invite, reconcile_confirmed_headcount
@@ -31,7 +32,7 @@ from capacity_policy import target_confirmed_headcount
 
 logger = logging.getLogger()
 
-# ── Jade system prompt ────────────────────────────────────────────────────────
+# Jade system prompt
 
 from jade_prompt import JADE_SYSTEM_PROMPT
 
@@ -42,7 +43,7 @@ from sms_intent import (
     _contains_topic,
 )
 
-# ── DynamoDB helpers ──────────────────────────────────────────────────────────
+# DynamoDB helpers
 
 _DDB = boto3.resource("dynamodb")
 
@@ -66,14 +67,7 @@ def _events_table():
 
 def _get_current_event() -> dict:
     try:
-        table = _events_table()
-        pointer = table.get_item(Key={"eventId": "current"}).get("Item") or {}
-        active_slug = (pointer.get("activeEventSlug") or pointer.get("eventSlug") or pointer.get("slug") or "").strip()
-        if active_slug and active_slug != "current":
-            canonical = table.get_item(Key={"eventId": active_slug}).get("Item") or {}
-            if canonical:
-                return {**canonical, "active": True, "activeEventSlug": active_slug}
-        return pointer
+        return read_current_event(_events_table())
     except Exception:
         logger.exception("sms_handler: failed to resolve current event")
         raise
@@ -649,7 +643,7 @@ def _display_time(value: str) -> str:
     except Exception:
         return raw
 
-# ── Plus one helpers ──────────────────────────────────────────────────────────
+# Plus one helpers
 
 from sms_plus_one import (
     plus_one_reservation_key as _po_reservation_key,
@@ -716,7 +710,7 @@ def _validate_plus_one_candidate(name: str, event_id: str, current_phone: str) -
 
 from sms_webhook import _verify_webhook_signature
 
-# ── Claude / Jade ─────────────────────────────────────────────────────────────
+# Claude / Jade
 
 def _build_event_context(member: dict = None) -> str:
     from jade_service import build_event_context
@@ -795,7 +789,7 @@ def _handle_host_approval(from_phone: str, text: str, sms_enabled: bool, host_ph
     return _handle_host_approval_impl(from_phone, text, sms_enabled, host_phones, deps=_host_approval_deps())
 
 
-# ── Payload helpers ───────────────────────────────────────────────────────────
+# Payload helpers
 
 def _extract_inbound_message(body: dict) -> tuple[str, str, str]:
     """Support Quo's real webhook envelope and a flat legacy/dev payload."""
@@ -813,7 +807,7 @@ def _extract_inbound_message(body: dict) -> tuple[str, str, str]:
     return event_type, from_phone, text
 
 
-# ── Main handler ──────────────────────────────────────────────────────────────
+# Main handler
 
 def _queue_host_request(phone, member, kind, detail):
     from host_requests import queue_request
@@ -848,7 +842,7 @@ def _handle_message(event, context, *, verified=False):
             logger.error("sms_handler: rejected request with invalid webhook signature")
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── Delivery confirmation webhook ─────────────────────────────────────
+        # Delivery confirmation webhook
         if event_type == "message.delivered":
             return _handle_delivery(raw_body)
 
@@ -862,7 +856,7 @@ def _handle_message(event, context, *, verified=False):
 
         sms_enabled = (os.getenv("SMS_ENABLED", "false") or "").lower() == "true"
 
-        # ── Opt-out (STOP/UNSUBSCRIBE) ────────────────────────────────────────
+        # Opt-out (STOP/UNSUBSCRIBE)
         # Accept punctuation/case/spacing variants of one keyword while
         # also accept explicit full-message requests such as "please stop texting me".
         if _is_opt_out_message(text):
@@ -876,7 +870,7 @@ def _handle_message(event, context, *, verified=False):
                     return {"statusCode": 503, "body": json.dumps({"ok": False})}
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── Host approval commands ────────────────────────────────────────────
+        # Host approval commands
         host_phones = get_host_phones()
         logger.info("sms_handler: from_phone=...%s text_len=%d host_count=%d", from_phone[-4:], len(normalized), len(host_phones))
         if from_phone in host_phones:
@@ -884,7 +878,7 @@ def _handle_message(event, context, *, verified=False):
             if host_result is not None:
                 return host_result
 
-        # ── Gate: approved members with SMS opt-in only ───────────────────────
+        # Gate: approved members with SMS opt-in only
         member = get_member(from_phone)
         if not member:
             # Unknown number — website link, at most once per day.
@@ -916,7 +910,7 @@ def _handle_message(event, context, *, verified=False):
         if re.search(r"(how old are you|are you single|date you|love you|lawn work|mow my|terrible day)", text, re.I):
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── Corrections / hallucination accusations must never be saved as +1 names ──
+        # Corrections / hallucination accusations must never be saved as +1 names
         if _is_correction_text(text, normalized):
             if sms_enabled:
                 try:
@@ -925,7 +919,7 @@ def _handle_message(event, context, *, verified=False):
                     logger.exception("sms_handler: correction fallback SMS failed phone=...%s", from_phone[-4:])
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── Awaiting plus one name ────────────────────────────────────────────
+        # Awaiting plus one name
         # Must run before keyword routing so a name reply like "Mike Smith"
         # doesn't fall through to the Jade general handler.
         confirmed_invite = _get_confirmed_invite(from_phone)
@@ -940,7 +934,7 @@ def _handle_message(event, context, *, verified=False):
                 send_sms(from_phone, guest_reply.strip())
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── STATUS QUESTION (not a fresh confirm) ────────────────────────────
+        # STATUS QUESTION (not a fresh confirm)
         # "I'm confirmed", "am I in", "did I confirm" are questions about state, not a
         # new RSVP. If already confirmed, answer; never re-trigger the confirmation flow.
         if _is_status_question(normalized):
@@ -953,7 +947,7 @@ def _handle_message(event, context, *, verified=False):
                         send_sms(from_phone, "Not yet — reply yes and I'll lock you in.")
                 return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── CONFIRMED ─────────────────────────────────────────────────────────
+        # CONFIRMED
         _rsvp_intent = _detect_rsvp_intent(text, normalized)
         if _rsvp_intent == "confirm":
             try:
@@ -1021,7 +1015,7 @@ def _handle_message(event, context, *, verified=False):
                 return {"statusCode": 503, "body": json.dumps({"ok": False})}
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── DECLINED ──────────────────────────────────────────────────────────
+        # DECLINED
         if _rsvp_intent == "decline":
             try:
                 invite = _get_pending_invite(from_phone)
@@ -1064,11 +1058,11 @@ def _handle_message(event, context, *, verified=False):
                 return {"statusCode": 503, "body": json.dumps({"ok": False})}
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── IGNORE — social acknowledgments, no response needed ──────────────
+        # IGNORE — social acknowledgments, no response needed
         if normalized in IGNORE_KEYWORDS:
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── CORRECTION / HALLUCINATION ACCUSATION ─────────────────────────────
+        # CORRECTION / HALLUCINATION ACCUSATION
         if any(phrase in normalized for phrase in ("HALLUCINAT", "YOU'RE WRONG", "YOURE WRONG", "THAT'S WRONG", "THATS WRONG", "NOT TRUE", "MAKING IT UP")):
             if sms_enabled:
                 try:
@@ -1077,7 +1071,7 @@ def _handle_message(event, context, *, verified=False):
                     logger.exception("sms_handler: correction SMS failed phone=...%s", from_phone[-4:])
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── RUNNING LATE ───────────────────────────────────────────────────────
+        # RUNNING LATE
         if any(phrase in normalized for phrase in RUNNING_LATE_KEYWORDS):
             if sms_enabled:
                 try:
@@ -1094,7 +1088,7 @@ def _handle_message(event, context, *, verified=False):
                     logger.exception("sms_handler: running late SMS failed phone=...%s", from_phone[-4:])
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── COST / TICKET — only expose ticket URL to invited/confirmed members ────
+        # COST / TICKET — only expose ticket URL to invited/confirmed members
         if any(re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", normalized) for phrase in COST_KEYWORDS):
             try:
                 ev = _get_current_event()
@@ -1128,7 +1122,7 @@ def _handle_message(event, context, *, verified=False):
                 logger.exception("sms_handler: cost reply failed phone=...%s", from_phone[-4:])
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── EXTRA GUESTS — one per invite, hard stop ───────────────────────────
+        # EXTRA GUESTS — one per invite, hard stop
         if any(phrase in normalized for phrase in EXTRA_GUEST_KEYWORDS):
             if sms_enabled:
                 try:
@@ -1145,7 +1139,7 @@ def _handle_message(event, context, *, verified=False):
                 send_sms(from_phone, "I'll have the person handling that get back to you.")
             return {"statusCode": 200, "body": json.dumps({"ok": True})}
 
-        # ── OPERATIONAL DETAILS — deterministic unknown handling ──────────────
+        # OPERATIONAL DETAILS — deterministic unknown handling
         # Legacy event records may still carry one fact in the retired Jade Answers field,
         # e.g. "Cash bar." Do not let Claude answer unrelated logistics such as
         # hookah or food from brand story.
@@ -1206,41 +1200,20 @@ def _handle_message(event, context, *, verified=False):
         except Exception:
             logger.exception("sms_handler: operational detail guard failed phone=...%s", from_phone[-4:])
 
-        # ── AMBIGUOUS — Jade asks for a direct confirm ─────────────────────────
-        if normalized in AMBIGUOUS_KEYWORDS:
-            try:
-                reply = _claude(text, mode="ambiguous", member=member)
-                if sms_enabled and reply:
-                    try:
-                        send_sms(from_phone, reply)
-                    except Exception:
-                        logger.exception("sms_handler: ambiguous SMS send failed phone=...%s", from_phone[-4:])
-            except Exception:
-                logger.exception("sms_handler: AMBIGUOUS Jade call failed phone=...%s", from_phone[-4:])
-                if sms_enabled:
-                    try:
-                        send_sms(from_phone, "Tell me yes if you want me to hold it.")
-                    except Exception:
-                        logger.exception("sms_handler: ambiguous fallback SMS failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # ── GENERAL — everything else goes to Jade ────────────────────────────
+        mode = "ambiguous" if normalized in AMBIGUOUS_KEYWORDS else "general"
         try:
-            reply = _claude(text, mode="general", member=member)
-            if sms_enabled and reply:
-                try:
-                    send_sms(from_phone, reply)
-                except Exception:
-                    logger.exception("sms_handler: general SMS send failed phone=...%s", from_phone[-4:])
-
-
+            reply = _claude(text, mode=mode, member=member)
+            delivery = "SMS send"
         except Exception:
-            logger.exception("sms_handler: GENERAL Jade call failed phone=...%s", from_phone[-4:])
-            if sms_enabled:
-                try:
-                    send_sms(from_phone, "Soon as I know.")
-                except Exception:
-                    logger.exception("sms_handler: general fallback SMS failed phone=...%s", from_phone[-4:])
+            logger.exception("sms_handler: %s Jade call failed phone=...%s", mode.upper(), from_phone[-4:])
+            reply = "Tell me yes if you want me to hold it." if mode == "ambiguous" else "Soon as I know."
+            delivery = "fallback SMS"
+
+        if sms_enabled and reply:
+            try:
+                send_sms(from_phone, reply)
+            except Exception:
+                logger.exception("sms_handler: %s %s failed phone=...%s", mode, delivery, from_phone[-4:])
 
         return {"statusCode": 200, "body": json.dumps({"ok": True})}
 

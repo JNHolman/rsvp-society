@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Jade v2 + wave-math contract tests. New behavior locked by the fix batch.
+"""Jade intent, privacy, and invitation wave contract tests.
 
 Dependency-light; no live SMS/DynamoDB. Pins: name-intent guards (casual replies are
 not captured as plus-one names), the leak firewall against the collapsed `description`
@@ -22,7 +22,7 @@ failures = []
 def check(name, cond):
     if not cond: failures.append(name)
 
-# ── Phase 1: name-intent — casual/correction/question replies are NOT names ──
+# name-intent — casual/correction/question replies are NOT names
 for not_a_name in ["ok ok", "yeah sure", "your wrong", "wait what", "idk lol",
                    "stop it", "thanks girl", "who is this", "lol ok"]:
     check(f"not captured as name: {not_a_name!r}", not intent._looks_like_person_name(not_a_name))
@@ -35,7 +35,7 @@ for real in ["Mike Johnson", "Raven Gillespie", "Jordan Banks Jr"]:
 for corr in ["you're hallucinating", "your hallucinating", "that's wrong", "you made that up"]:
     check(f"correction detected: {corr!r}", sms._is_correction_text(corr))
 
-# ── Phase 0: leak firewall against the collapsed description field ──
+# leak firewall against the collapsed description field
 class _FakeInv:
     def __init__(self, status): self.status = status
     def get_item(self, Key): return {"Item": {"status": self.status}}
@@ -71,7 +71,7 @@ check("legacy jadeNotes folded + stripped for unconfirmed", "4421" not in ctx_le
 ctx_conf = _ctx("CONFIRMED", {"description": "Rooftop. Food from Las Mamas."})
 check("CONFIRMED context includes description", "Las Mamas" in ctx_conf)
 
-# ── Phase 0.5: wave-math ──
+# wave-math
 # WAVE-A: real show-rate is used (lower show-rate -> higher target -> more invites).
 hi_show = inv._calc_invite_suggestion(100, 0, 50, actual_confirm_rate=0.30, show_rate=0.90, responses=50)
 lo_show = inv._calc_invite_suggestion(100, 0, 50, actual_confirm_rate=0.30, show_rate=0.45, responses=50)
@@ -108,7 +108,7 @@ _p = _sms.JADE_SYSTEM_PROMPT
 check("prompt makes saved status authoritative", "The saved status is authoritative" in _p)
 check("prompt leaves updates to application", "The application processes those changes" in _p)
 
-# ── Bug A: bare name outside awaiting-context must deflect, never greet ──
+# Bug A: bare name outside awaiting-context must deflect, never greet
 import sms_handler as _smsA
 def _bare_catch(t):
     n=t.upper().strip()

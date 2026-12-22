@@ -62,7 +62,7 @@ jobs:
 
       - name: Run complete regression baseline
         working-directory: ./backend/lambda
-        run: bash run_step1_tests.sh
+        run: bash run_tests.sh
         env:
           AWS_DEFAULT_REGION: us-east-1
           AWS_ACCESS_KEY_ID: testing

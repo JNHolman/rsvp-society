@@ -1,4 +1,4 @@
-// ── Form ──
+// Form
 const smsOptInEl = document.getElementById('smsOptIn');
 const submitBtn  = document.getElementById('submitBtn');
 smsOptInEl.addEventListener('change', () => {
@@ -58,7 +58,7 @@ async function handleSubmit(e) {
 
 document.getElementById('accessForm').addEventListener('submit', handleSubmit);
 
-// ── Smooth scroll ──
+// Smooth scroll
 document.querySelectorAll('a[href^="#"]').forEach(a => {
   if (a.getAttribute('onclick')) return;
   a.addEventListener('click', e => {

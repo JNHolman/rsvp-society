@@ -25,6 +25,16 @@ def _ttl_90_days() -> int:
     return int((datetime.now(timezone.utc).timestamp()) + (90 * 24 * 60 * 60))
 
 
+def read_current_event(table) -> dict:
+    pointer = table.get_item(Key={"eventId": "current"}).get("Item") or {}
+    active_slug = (pointer.get("activeEventSlug") or pointer.get("eventSlug") or pointer.get("slug") or "").strip()
+    if active_slug and active_slug != "current":
+        canonical = table.get_item(Key={"eventId": active_slug}).get("Item") or {}
+        if canonical:
+            return {**canonical, "active": True, "activeEventSlug": active_slug}
+    return pointer
+
+
 def normalize_phone(raw: str) -> str:
     if not raw:
         raise ValueError("phone is required")

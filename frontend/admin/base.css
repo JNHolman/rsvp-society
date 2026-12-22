@@ -426,7 +426,6 @@ main {
   .member-table td:nth-child(5) { display: none; }
 }
 
-/* Settings panel removed — dead scaffolding deleted */
 
 /* Operational density restoration */
 main{max-width:1320px;}

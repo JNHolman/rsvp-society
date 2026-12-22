@@ -8,14 +8,14 @@
 # Reuses the cached Jade persona prompt. The invite is guaranteed venue/address-free.
 # =============================================================================
 
-# ── Resource: /admin/event/draft-message ──────────────────────────────────────
+# Resource: /admin/event/draft-message
 resource "aws_api_gateway_resource" "admin_event_draft_message" {
   rest_api_id = aws_api_gateway_rest_api.api.id
   parent_id   = aws_api_gateway_resource.admin_event.id
   path_part   = "draft-message"
 }
 
-# ── POST ──────────────────────────────────────────────────────────────────────
+# POST
 resource "aws_api_gateway_method" "admin_event_draft_message_post" {
   rest_api_id   = aws_api_gateway_rest_api.api.id
   resource_id   = aws_api_gateway_resource.admin_event_draft_message.id
@@ -32,7 +32,7 @@ resource "aws_api_gateway_integration" "admin_event_draft_message_post" {
   uri                     = aws_lambda_function.admin_handler.invoke_arn
 }
 
-# ── OPTIONS (CORS preflight) ──────────────────────────────────────────────────
+# OPTIONS (CORS preflight)
 resource "aws_api_gateway_method" "admin_event_draft_message_options" {
   rest_api_id   = aws_api_gateway_rest_api.api.id
   resource_id   = aws_api_gateway_resource.admin_event_draft_message.id

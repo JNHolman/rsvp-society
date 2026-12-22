@@ -10,7 +10,7 @@ from sms_adapter import get_secret_string
 
 logger = logging.getLogger()
 
-# ── Webhook signature verification (#33) ─────────────────────────────────────
+# Webhook signature verification
 
 def _verify_webhook_signature(event: dict) -> bool:
     """Verify current Standard-Webhooks or legacy OpenPhone-era Quo signatures."""

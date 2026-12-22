@@ -16,10 +16,10 @@ while IFS= read -r -d '' file; do
   node --input-type=module --check < "$file" >/dev/null
 done < <(find "$ROOT/frontend" -type f -name '*.js' -print0)
 
-echo '== Step 1 Python characterization + known-defect contracts =='
+echo '== Python characterization and regression contracts =='
 python -m unittest characterization_tests known_defect_contract_tests -v
 
-echo '== Step 1 frontend execution contracts =='
+echo '== Frontend execution contracts =='
 node --test frontend_characterization_tests.mjs
 
 echo '== Production reconciliation tool contracts =='
@@ -78,4 +78,4 @@ else
   echo 'SKIP: coverage command is not installed.'
 fi
 
-echo 'Step 1 baseline checks passed.'
+echo 'Regression checks passed.'

@@ -44,7 +44,7 @@ echo "  Repo root: $REPO_ROOT"
 echo "  Output:    $OUT"
 echo ""
 
-# ── Lambda bundle (canonical build path) ─────────────────────────────────────
+# Lambda bundle (canonical build path)
 # build_lambda.sh is the single source of truth for runtime package contents.
 # export_clean.sh must never maintain a second exclusion/copy list.
 LAMBDA_OUT="$OUT/lambda-bundle.zip"
@@ -52,7 +52,7 @@ bash "$LAMBDA_DIR/build_lambda.sh"
 cp "$TERRAFORM_DIR/lambda_bundle.zip" "$LAMBDA_OUT"
 echo "  ✓ lambda-bundle.zip ($(du -sh "$LAMBDA_OUT" | cut -f1))"
 
-# ── Terraform source ─────────────────────────────────────────────────────────
+# Terraform source
 TERRAFORM_OUT="$OUT/terraform-source.zip"
 rm -f "$TERRAFORM_OUT"
 if [[ -f "$TERRAFORM_DIR/.terraform.lock.hcl" ]]; then
@@ -62,7 +62,7 @@ else
 fi
 echo "  ✓ terraform-source.zip ($(du -sh "$TERRAFORM_OUT" | cut -f1))"
 
-# ── Frontend deploy ──────────────────────────────────────────────────────────
+# Frontend deploy
 FRONTEND_OUT="$OUT/frontend-deploy.zip"
 if [[ -d "$FRONTEND_DIR" ]]; then
   rm -f "$FRONTEND_OUT"

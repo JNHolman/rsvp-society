@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -149,6 +149,94 @@ class ReconcileContract(unittest.TestCase):
         codes = {f["code"] for f in pr.reconcile(snap, now=NOW)["findings"]}
         self.assertNotIn("ATTENDED_MISSING_CHECKIN", codes)
         self.assertNotIn("PLUS_ONE_ATTENDED_MISSING_CHECKIN", codes)
+
+    def test_consent_report_includes_both_findings_in_order(self):
+        snap = clean_snapshot()
+        snap["members"][0]["optOut"] = "yes"
+        self.assertEqual(pr.reconcile(snap, now=NOW), {
+            "generatedAt": "2026-09-28T16:00:00+00:00", "readOnly": True,
+            "tableCounts": {"members": 1, "events": 2, "invites": 1, "jobs": 0, "checkins": 2, "pendingApprovals": 0},
+            "summary": {"errors": 1, "warnings": 1, "findings": 2, "clean": False},
+            "findings": [
+                {"severity": "ERROR", "code": "MEMBER_CONSENT_CONFLICT", "entity": "phone:8bdea123:...1212",
+                 "message": "Member is simultaneously opted out and SMS opted in.", "details": {}},
+                {"severity": "WARN", "code": "MEMBER_OPTOUT_MISSING_TIMESTAMP", "entity": "phone:8bdea123:...1212",
+                 "message": "Opted-out member has no optOutAt timestamp.", "details": {}},
+            ],
+        })
+
+    def test_duplicate_identity_lists_distinct_nonempty_phones_in_sorted_order(self):
+        snap = clean_snapshot()
+        member = snap["members"][0]
+        snap["members"].extend([dict(member), dict(member, phone=""), dict(member, phone="+15025550001")])
+        findings = pr.reconcile(snap, now=NOW)["findings"]
+        self.assertEqual([f["code"] for f in findings], ["MEMBER_POSSIBLE_DUPLICATE_IDENTITY"])
+        self.assertEqual(findings[0]["details"], {
+            "zipCode": "40205", "phones": ["phone:5ba05a2c:...0001", "phone:8bdea123:...1212"], "count": 2,
+        })
+
+    def test_finalized_findings_count_each_event_and_invite_row(self):
+        snap = clean_snapshot()
+        event = snap["events"][1]
+        event["attendanceFinalized"] = True
+        snap["events"].extend([dict(event), dict(event, attendanceFinalized=False)])
+        invite = snap["invites"][0]
+        invite.update(status="CONFIRMED", plusOneAttendedAt=None)
+        snap["invites"].extend([dict(invite), dict(invite, status="DECLINED"), dict(invite, eventId="current")])
+        codes = [f["code"] for f in pr.reconcile(snap, now=NOW)["findings"]]
+        self.assertEqual(codes.count("FINALIZED_UNRESOLVED_CONFIRMED"), 4)
+        self.assertEqual(codes.count("FINALIZED_UNRESOLVED_PLUS_ONE"), 6)
+
+    def test_approval_expiry_distinguishes_numeric_zero_and_string_zero(self):
+        snap = clean_snapshot()
+        member = snap["members"][0]
+        member.update(status="PENDING", pendingExpiresAt=NOW)
+        approval = {"memberPhone": member["phone"]}
+        snap["pending_approvals"] = [approval] + [
+            dict(approval, expiresAt=value) for value in (0, "0", "invalid", int(NOW.timestamp()))
+        ]
+        findings = pr.reconcile(snap, now=NOW)["findings"]
+        stale = [f["details"] for f in findings if f["code"] == "APPROVAL_STALE"]
+        self.assertEqual(stale, [
+            {"memberStatus": "PENDING", "memberExpired": True, "approvalExpired": expired}
+            for expired in (False, False, True, False, True)
+        ])
+
+    def test_checkin_and_job_age_thresholds_are_inclusive(self):
+        snap = clean_snapshot()
+        snap["checkins"] = []
+        for seconds in (0, 1):
+            with self.subTest(seconds=seconds):
+                attended = NOW - timedelta(days=91, seconds=seconds)
+                snap["invites"][0].update(attendedAt=attended, plusOneAttendedAt=attended,
+                                          jobId="missing", createdAt=NOW - timedelta(days=31, seconds=seconds))
+                snap["jobs"] = [{"jobId": "open", "status": "QUEUED",
+                                 "updatedAt": NOW - timedelta(minutes=30) + timedelta(seconds=seconds)}]
+                codes = [f["code"] for f in pr.reconcile(snap, now=NOW)["findings"]]
+                self.assertEqual(codes, [] if seconds else [
+                    "ATTENDED_MISSING_CHECKIN", "INVITE_JOB_STUCK",
+                    "PLUS_ONE_ATTENDED_MISSING_CHECKIN", "RECENT_INVITE_JOB_MISSING",
+                ])
+
+    def test_excluded_job_kinds_still_satisfy_invite_references(self):
+        snap = clean_snapshot()
+        snap["invites"][0].update(jobId="job", invitedAt=NOW)
+        for kind in ("PREVIEW_LOCK", "ACCESS_REPLY_LIMIT", "INBOUND_RECEIPT"):
+            with self.subTest(kind=kind):
+                snap["jobs"] = [{"jobId": "job", "kind": kind, "status": "QUEUED",
+                                 "updatedAt": NOW - timedelta(hours=1), "invitesWritten": 0}]
+                self.assertEqual(pr.reconcile(snap, now=NOW)["findings"], [])
+
+    def test_counter_findings_keep_field_order_and_zero_lower_bounds(self):
+        snap = clean_snapshot()
+        snap["members"][0].update(invitedCount=0, confirmedCount=0, attendedCount=0, noShowCount=-1)
+        findings = pr.reconcile(snap, now=NOW)["findings"]
+        self.assertEqual([f["details"] for f in findings], [
+            {"field": "invitedCount", "stored": 0, "minimumDerived": 1},
+            {"field": "confirmedCount", "stored": 0, "minimumDerived": 1},
+            {"field": "attendedCount", "stored": 0, "minimumDerived": 1},
+            {"field": "noShowCount", "stored": -1, "minimumDerived": 0},
+        ])
 
     def test_manual_github_workflow_is_read_only_and_does_not_block_by_default(self):
         workflow = (HERE.parents[1] / ".github" / "workflows" / "reconcile-production.yml").read_text()

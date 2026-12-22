@@ -31,7 +31,7 @@ from location_resolver import ZipLookupUnavailable, resolve_us_zip
 
 logger = logging.getLogger()
 
-# ── Event lifecycle states ────────────────────────────────────────────────────
+# Event lifecycle states
 EVENT_STATES = ("DRAFT", "LIVE", "ARCHIVED")
 
 REQUIRED_FOR_LIVE = {
@@ -566,7 +566,7 @@ def get_admin_event(event: dict, headers: dict, token: str) -> dict:
     return resp(headers, 200, {"ok": True, "event": ev or {}, "communicationSchedule": schedule})
 
 
-def save_admin_event(event: dict, headers: dict, token: str) -> dict:
+def _save_admin_event(event: dict, headers: dict, token: str, *, audit_fields: tuple[str, ...]) -> dict:
     data = get_body(event)
     set_active = coerce_bool(data.get("setActive", False))
     try:
@@ -576,11 +576,14 @@ def save_admin_event(event: dict, headers: dict, token: str) -> dict:
         return resp(headers, 503, {"ok": False, "error": "ZIP lookup is temporarily unavailable"})
     except ValueError as ve:
         return resp(headers, 400, {"ok": False, "error": str(ve)})
-    log_action(token=token, action=ACTION_EVENT_UPDATED,
-               metadata={"date": ev.get("date"), "venue": ev.get("venue"),
-                         "capacity": ev.get("capacity"), "eventSlug": ev.get("eventSlug"),
-                         "setActive": set_active})
+    metadata = {key: ev.get(key) for key in audit_fields}
+    metadata["setActive"] = set_active
+    log_action(token=token, action=ACTION_EVENT_UPDATED, metadata=metadata)
     return resp(headers, 200, {"ok": True, "event": ev})
+
+
+def save_admin_event(event: dict, headers: dict, token: str) -> dict:
+    return _save_admin_event(event, headers, token, audit_fields=("date", "venue", "capacity", "eventSlug"))
 
 
 def list_admin_events(event: dict, headers: dict, token: str) -> dict:
@@ -589,17 +592,7 @@ def list_admin_events(event: dict, headers: dict, token: str) -> dict:
 
 
 def create_or_update_admin_event(event: dict, headers: dict, token: str) -> dict:
-    data = get_body(event)
-    set_active = coerce_bool(data.get("setActive", False))
-    try:
-        ev = _save_event_record(data, set_active=set_active)
-    except ZipLookupUnavailable:
-        logger.exception("event ZIP lookup unavailable")
-        return resp(headers, 503, {"ok": False, "error": "ZIP lookup is temporarily unavailable"})
-    except ValueError as ve:
-        return resp(headers, 400, {"ok": False, "error": str(ve)})
-    log_action(token=token, action=ACTION_EVENT_UPDATED, metadata={"eventSlug": ev.get("eventSlug"), "setActive": set_active})
-    return resp(headers, 200, {"ok": True, "event": ev})
+    return _save_admin_event(event, headers, token, audit_fields=("eventSlug",))
 
 
 def set_active_admin_event(event: dict, headers: dict, token: str) -> dict:

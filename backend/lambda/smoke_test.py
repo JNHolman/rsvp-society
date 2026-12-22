@@ -28,7 +28,7 @@ def check(label, ok, detail=""):
     print(line)
     return ok
 
-def get(url, token=None, expect_status=200):
+def get(url, token=None):
     try:
         req = urllib.request.Request(url)
         if token:
@@ -123,14 +123,14 @@ def run_smoke_tests(api_base, token):
     print(f"API: {api_base}")
     print(f"{'='*50}\n")
 
-    # ── 1. API health ────────────────────────────────────────────────────────
+    # 1. API health
     print("1. API Health")
     status, data = get(f"{api_base}/health")
     check("Health endpoint responds", status == 200, f"status={status}")
     check("DynamoDB reachable", data.get("checks", {}).get("dynamodb") == "ok",
           str(data.get("checks", {})))
 
-    # ── 2. Public event endpoint ─────────────────────────────────────────────
+    # 2. Public event endpoint
     print("\n2. Public Event")
     status, data = get(f"{api_base}/event")
     check("Public /event responds", status in [200, 404], f"status={status}")
@@ -143,7 +143,7 @@ def run_smoke_tests(api_base, token):
         check("description not in public event", "description" not in ev,
               f"found description: {ev.get('description', '')[:30]}")
 
-    # ── 3. Admin auth ────────────────────────────────────────────────────────
+    # 3. Admin auth
     print("\n3. Admin Auth")
     status, data = get(f"{api_base}/admin/members?status=PENDING")
     check("Unauthenticated request rejected", status == 401, f"status={status}")
@@ -152,12 +152,12 @@ def run_smoke_tests(api_base, token):
         status, data = get(f"{api_base}/admin/members?status=PENDING", token=token)
         check("Authenticated request accepted", status == 200, f"status={status}")
 
-        # ── 4. Admin event ───────────────────────────────────────────────────
+        # 4. Admin event
         print("\n4. Admin Event")
         status, data = get(f"{api_base}/admin/event", token=token)
         check("Admin event endpoint responds", status in [200, 404], f"status={status}")
 
-        # ── 5. Invite preview ────────────────────────────────────────────────
+        # 5. Invite preview
         print("\n5. Invite Preview")
         status, data = post(f"{api_base}/admin/invite/preview",
             {"eventId": "smoke-test", "capacity": 10, "femalePercent": 60,
@@ -165,7 +165,7 @@ def run_smoke_tests(api_base, token):
             token=token)
         check("Invite preview responds", status in [200, 400, 404], f"status={status}")
 
-        # ── 6. Job status endpoint ───────────────────────────────────────────
+        # 6. Job status endpoint
         print("\n6. Job Status Endpoint")
         status, data = get(f"{api_base}/admin/invite/status?jobId=smoke-test-fake", token=token)
         check("Job status endpoint responds", status in [404, 400], f"status={status}")
@@ -173,7 +173,7 @@ def run_smoke_tests(api_base, token):
     if token:
         run_event_flow_tests(api_base, token)
 
-    # ── Summary ──────────────────────────────────────────────────────────────
+    # Summary
     print(f"\n{'='*50}")
     passed = sum(1 for ok, _, _ in results if ok)
     total  = len(results)

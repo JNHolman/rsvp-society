@@ -14,14 +14,14 @@
 # member_store.record_attendance() at check-in time.
 # =============================================================================
 
-# ── Resource: /admin/event/analytics ──────────────────────────────────────────
+# Resource: /admin/event/analytics
 resource "aws_api_gateway_resource" "admin_event_analytics" {
   rest_api_id = aws_api_gateway_rest_api.api.id
   parent_id   = aws_api_gateway_resource.admin_event.id
   path_part   = "analytics"
 }
 
-# ── GET ───────────────────────────────────────────────────────────────────────
+# GET
 resource "aws_api_gateway_method" "admin_event_analytics_get" {
   rest_api_id   = aws_api_gateway_rest_api.api.id
   resource_id   = aws_api_gateway_resource.admin_event_analytics.id
@@ -38,7 +38,7 @@ resource "aws_api_gateway_integration" "admin_event_analytics_get" {
   uri                     = aws_lambda_function.admin_handler.invoke_arn
 }
 
-# ── OPTIONS (CORS preflight) ──────────────────────────────────────────────────
+# OPTIONS (CORS preflight)
 resource "aws_api_gateway_method" "admin_event_analytics_options" {
   rest_api_id   = aws_api_gateway_rest_api.api.id
   resource_id   = aws_api_gateway_resource.admin_event_analytics.id

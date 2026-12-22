@@ -2,6 +2,7 @@ import { state } from './state.js';
 import { API_DEFAULT } from './constants.js';
 
 const DEFAULT_MAX_PAGE_REQUESTS = 250;
+const PAGE_TOKEN_FIELDS = ['next_page_token', 'nextPageToken', 'nextToken', 'cursor'];
 
 export async function apiFetch(path, options = {}, config = {}) {
   const { auth = true } = config;
@@ -32,12 +33,16 @@ export async function apiFetch(path, options = {}, config = {}) {
 
 export async function apiJson(path, options = {}, config = {}) {
   const response = await apiFetch(path, options, config);
-  let data = {};
+  let data;
 
   try {
     data = await response.json();
   } catch {
-    data = {};
+    if (!config.requireJsonContainer || !response.ok) data = {};
+  }
+
+  if (config.requireJsonContainer && response.ok && (!data || typeof data !== 'object')) {
+    throw new Error(`Malformed API response (${response.status}). Expected a JSON object or array.`);
   }
 
   if (!response.ok || data.ok === false) {
@@ -50,38 +55,16 @@ export async function apiJson(path, options = {}, config = {}) {
   return data;
 }
 
-export function getNextPageSpec(payload, nextPageFallback) {
-  const tokenPairs = [
-    ['next_page_token', 'next_page_token'],
-    ['nextPageToken', 'nextPageToken'],
-    ['nextToken', 'nextToken'],
-    ['token', 'token'],
-    ['cursor', 'cursor'],
-    ['nextCursor', 'nextCursor'],
-    ['lastEvaluatedKey', 'lastEvaluatedKey'],
-  ];
-
-  for (const [field, param] of tokenPairs) {
-    if (payload?.[field]) return { param, value: payload[field] };
-  }
-
+function expectsContinuation(payload) {
   const currentPage = Number(payload?.page ?? payload?.pageNumber ?? payload?.currentPage);
   const totalPages = Number(payload?.totalPages ?? payload?.pages);
-  if (Number.isFinite(currentPage) && Number.isFinite(totalPages) && currentPage < totalPages) {
-    return { param: 'page', value: currentPage + 1 };
-  }
-
-  if (payload?.hasMore === true || payload?.more === true) {
-    return { param: 'page', value: nextPageFallback };
-  }
-
-  return null;
+  return payload?.hasMore === true || payload?.more === true
+    || Boolean(payload?.token || payload?.nextCursor || payload?.lastEvaluatedKey)
+    || (Number.isFinite(currentPage) && Number.isFinite(totalPages) && currentPage < totalPages);
 }
 
-export function withQuery(path, param, value) {
-  const url = new URL(path, 'https://placeholder.local');
-  url.searchParams.set(param, typeof value === 'string' ? value : JSON.stringify(value));
-  return `${url.pathname}${url.search}`;
+function paginationError(message, code, path, pagesFetched) {
+  return Object.assign(new Error(message), { code, path, pagesFetched });
 }
 
 function resolveMaxPages(options = {}) {
@@ -95,60 +78,47 @@ function resolveMaxPages(options = {}) {
 
 export async function fetchAllPages(basePath, itemExtractor, options = {}) {
   const maxPages = resolveMaxPages(options);
-  let path = basePath;
-  let pageFallback = 2;
+  const url = new URL(basePath, API_DEFAULT);
+  const requestConfig = { ...options.requestConfig, requireJsonContainer: true };
   const pages = [];
-  const seen = new Set();
+  const items = [];
+  const initialToken = url.searchParams.get('nextPageToken')
+    || PAGE_TOKEN_FIELDS.map((field) => url.searchParams.get(field)).find(Boolean);
+  const seenTokens = new Set(initialToken ? [initialToken.trim()] : []);
 
-  const seedPages = Array.isArray(options.initialPages) ? options.initialPages.filter(Boolean) : [];
-  if (seedPages.length) {
-    pages.push(...seedPages);
-    const firstSeedPath = options.initialPath || basePath;
-    seen.add(firstSeedPath);
-
-    const lastSeed = seedPages[seedPages.length - 1];
-    const nextAfterSeed = getNextPageSpec(lastSeed, pageFallback);
-    if (!nextAfterSeed) {
-      const items = pages.flatMap((payload) => {
-        const extracted = itemExtractor(payload);
-        return Array.isArray(extracted) ? extracted : [];
-      });
-      return { pages, items };
-    }
-
-    path = withQuery(basePath, nextAfterSeed.param, nextAfterSeed.value);
-    pageFallback += seedPages.length;
-  } else {
-    seen.add(path);
-  }
-
-  while (pages.length < maxPages) {
-    const payload = await apiJson(path, options.requestOptions || {}, options.requestConfig || {});
+  while (true) {
+    const payload = await apiJson(url.href, options.requestOptions || {}, requestConfig);
     pages.push(payload);
 
-    const nextSpec = getNextPageSpec(payload, pageFallback);
-    if (!nextSpec) break;
+    const pageItems = itemExtractor(payload);
+    if (!Array.isArray(pageItems)) {
+      throw paginationError(`Incomplete results for ${basePath}. Expected an array of items.`,
+        'PAGINATION_INCOMPLETE', basePath, pages.length);
+    }
+    for (const item of pageItems) items.push(item);
 
-    const nextPath = withQuery(basePath, nextSpec.param, nextSpec.value);
-    if (seen.has(nextPath)) break;
-    seen.add(nextPath);
-    path = nextPath;
-    pageFallback += 1;
+    const field = PAGE_TOKEN_FIELDS.find((name) => payload?.[name]);
+    if (!field && !expectsContinuation(payload)) break;
+
+    const value = field ? payload[field] : null;
+    const token = typeof value === 'string' ? value.trim() : '';
+    if (!token) {
+      throw paginationError(`Incomplete results for ${basePath}. The API did not provide a usable continuation token.`,
+        'PAGINATION_INCOMPLETE', basePath, pages.length);
+    }
+    if (seenTokens.has(token)) {
+      throw paginationError(`Incomplete results for ${basePath}. The API repeated a continuation token.`,
+        'PAGINATION_TOKEN_REPEATED', basePath, pages.length);
+    }
+    if (pages.length >= maxPages) {
+      throw paginationError(`Pagination limit reached for ${basePath}. Increase rsvp_max_page_requests or add a backend summary endpoint.`,
+        'PAGINATION_LIMIT_REACHED', basePath, pages.length);
+    }
+
+    seenTokens.add(token);
+    for (const name of PAGE_TOKEN_FIELDS) url.searchParams.delete(name);
+    url.searchParams.set(field, token);
   }
-
-  const lastPayload = pages[pages.length - 1];
-  if (pages.length >= maxPages && getNextPageSpec(lastPayload, pageFallback)) {
-    const error = new Error(`Pagination limit reached for ${basePath}. Increase rsvp_max_page_requests or add a backend summary endpoint.`);
-    error.code = 'PAGINATION_LIMIT_REACHED';
-    error.path = basePath;
-    error.pagesFetched = pages.length;
-    throw error;
-  }
-
-  const items = pages.flatMap((payload) => {
-    const extracted = itemExtractor(payload);
-    return Array.isArray(extracted) ? extracted : [];
-  });
 
   return { pages, items };
 }

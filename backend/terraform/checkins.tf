@@ -1,10 +1,8 @@
-# ─────────────────────────────────────────────────────────────────────────────
 # checkins.tf
 # Per-event check-in deduplication table.
 # Composite key: eventId (hash) + phone (range).
 # A ConditionExpression on put_item guarantees idempotent check-ins —
 # repeated taps on the door iPad never double-count attendance.
-# ─────────────────────────────────────────────────────────────────────────────
 
 resource "aws_dynamodb_table" "checkins" {
   name         = "rsvp-checkins"
@@ -39,11 +37,9 @@ resource "aws_dynamodb_table" "checkins" {
   }
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
 # IAM: checkins access is granted via iam_per_function.tf.
 # The admin_handler inline policy includes dynamodb:PutItem on this table ARN.
 # No separate policy or attachment needed here.
-# ─────────────────────────────────────────────────────────────────────────────
 
 output "checkins_table_name" {
   value       = aws_dynamodb_table.checkins.name

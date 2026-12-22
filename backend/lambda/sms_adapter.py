@@ -18,12 +18,13 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
+
+from store_common import normalize_phone as _normalize_e164
+
 logger = logging.getLogger()
 
 
 def coerce_bool(value) -> bool:
-    """Duplicated from admin_shared — cannot import from there because
-    admin_shared imports get_secret_string from this module (circular)."""
     if isinstance(value, bool):
         return value
     if value is None:
@@ -43,7 +44,7 @@ def coerce_bool(value) -> bool:
 _FROM_ID_CACHE: Optional[str] = None
 
 
-# ── Secrets Manager ───────────────────────────────────────────────────────────
+# Secrets Manager
 
 def get_secret_string(secret_id: str) -> str:
     """
@@ -110,27 +111,7 @@ def get_host_phones() -> List[str]:
     return out
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-def _normalize_e164(raw: str) -> str:
-    """Best-effort E.164 normalizer (US default if 10 digits)."""
-    if not raw:
-        raise ValueError("phone is required")
-    s = raw.strip()
-    if s.startswith("+"):
-        digits = re.sub(r"\D", "", s)
-        if not (10 <= len(digits) <= 15):
-            raise ValueError("phone must be valid E.164 length (10–15 digits)")
-        return f"+{digits}"
-    digits = re.sub(r"\D", "", s)
-    if len(digits) == 10:
-        return f"+1{digits}"
-    if len(digits) == 11 and digits.startswith("1"):
-        return f"+{digits}"
-    if 10 <= len(digits) <= 15:
-        return f"+{digits}"
-    raise ValueError("phone must be valid E.164")
-
+# Helpers
 
 def _digits(s: str) -> str:
     return re.sub(r"\D", "", s or "")
@@ -227,7 +208,7 @@ def _extract_id_and_number(item: dict) -> Tuple[Optional[str], Optional[str]]:
     return phone_id, phone_e164
 
 
-# ── Welcome SMS ───────────────────────────────────────────────────────────────
+# Welcome SMS
 
 def maybe_send_welcome(member: dict) -> bool:
     """
@@ -287,7 +268,7 @@ def maybe_send_welcome(member: dict) -> bool:
     return True
 
 
-# ── Core send ─────────────────────────────────────────────────────────────────
+# Core send
 
 def _resolve_api_key() -> str:
     secret_id = os.getenv("QUO_API_KEY_SECRET_ID")

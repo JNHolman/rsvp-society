@@ -32,8 +32,6 @@ body {
   cursor: auto;
 }
 
-.cursor { display:none !important; position: fixed; width: 5px; height: 5px; background: var(--gold); border-radius: 50%; pointer-events: none; z-index: 9999; transform: translate(-50%,-50%); }
-.cursor-ring { display:none !important; position: fixed; width: 24px; height: 24px; border: 1px solid rgba(212,185,106,0.3); border-radius: 50%; pointer-events: none; z-index: 9998; transform: translate(-50%,-50%); transition: width .3s, height .3s; }
 
 nav {
   position: fixed;
@@ -183,7 +181,7 @@ nav {
 }
 
 @media (max-width: 768px) {
-  .cursor, .cursor-ring { display: none !important; }
+
   * { cursor: auto !important; }
   nav { padding: 20px 24px; }
   .page-header {
@@ -207,8 +205,6 @@ nav {
 </head>
 <body>
 
-<div class="cursor" id="cursor"></div>
-<div class="cursor-ring" id="ring"></div>
 
 <nav>
   <a href="/" class="nav-wordmark">[RSVP] Society</a>

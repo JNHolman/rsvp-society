@@ -2,7 +2,7 @@ import { API_DEFAULT } from './constants.js';
 const KNOWN_EVENTS_KEY = 'rsvp_known_events';
 const MAX_KNOWN_EVENTS = 50;
 
-function parseBool(value) {
+export function parseBool(value) {
   if (typeof value === 'boolean') return value;
   if (value == null) return false;
   if (typeof value === 'number') return value !== 0;

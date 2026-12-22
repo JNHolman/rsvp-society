@@ -201,6 +201,57 @@ class TestAdminRoutingContract(unittest.TestCase):
 
 
 class TestCurrentEventContract(unittest.TestCase):
+    def test_messaging_handlers_resolve_current_pointer_and_legacy_rows(self):
+        for handler in (invite_handler, sms_handler, reminder_handler):
+            for pointer, slug in (({}, None), ({"eventId": "current", "date": "legacy"}, None),
+                                  ({"activeEventSlug": "current"}, None), ({"slug": "a"}, "a"),
+                                  ({"eventSlug": "a", "slug": "b"}, "a"),
+                                  ({"activeEventSlug": " a ", "eventSlug": "b"}, "a")):
+                with self.subTest(handler=handler.__name__, pointer=pointer), patch.object(handler, "_events_table") as table:
+                    read = table.return_value.get_item
+                    read.side_effect = [{"Item": pointer}, {"Item": {"eventId": "a", "active": False}}]
+                    expected = {"eventId": "a", "active": True, "activeEventSlug": "a"} if slug else pointer
+                    self.assertEqual(handler._get_current_event(), expected)
+                    keys = ["current", slug] if slug else ["current"]
+                    self.assertEqual([c.kwargs for c in read.call_args_list], [{"Key": {"eventId": k}} for k in keys])
+
+    def test_missing_canonical_row_and_read_failures(self):
+        pointer = {"activeEventSlug": "missing"}
+        for handler in (invite_handler, sms_handler, reminder_handler):
+            with self.subTest(handler=handler.__name__), patch.object(handler, "_events_table") as table:
+                read = table.return_value.get_item
+                read.side_effect = [{"Item": pointer}, {}]
+                self.assertEqual(handler._get_current_event(), pointer)
+                for prefix in ([], [{"Item": pointer}]):
+                    read.side_effect = prefix + [RuntimeError("unavailable")]
+                    with self.assertLogs(handler.logger, "ERROR"):
+                        if handler is reminder_handler:
+                            self.assertEqual(handler._get_current_event(), {})
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                handler._get_current_event()
+
+    def test_event_save_routes_preserve_audit_fields_and_errors(self):
+        routes = admin_event_routes
+        saved = {"eventSlug": "gala", "date": "2027-02-01", "venue": "Hall", "capacity": 50}
+        event = {"body": json.dumps({"setActive": "yes"})}
+        for route, metadata in ((routes.save_admin_event, saved), (routes.create_or_update_admin_event, {"eventSlug": "gala"})):
+            with self.subTest(route=route.__name__), patch.object(routes, "_save_event_record", return_value=saved) as save, \
+                 patch.object(routes, "log_action") as audit:
+                result = route(event, {}, "token")
+                self.assertEqual(result["statusCode"], 200)
+                self.assertEqual(_body(result), {"ok": True, "event": saved})
+                save.assert_called_once_with({"setActive": "yes"}, set_active=True)
+                audit.assert_called_once_with(token="token", action=routes.ACTION_EVENT_UPDATED,
+                                              metadata={**metadata, "setActive": True})
+                for error, code, message in ((ValueError("invalid"), 400, "invalid"),
+                                             (routes.ZipLookupUnavailable("down"), 503, "ZIP lookup is temporarily unavailable")):
+                    save.side_effect = error
+                    result = route(event, {}, "token")
+                    self.assertEqual(result["statusCode"], code)
+                    self.assertEqual(_body(result), {"ok": False, "error": message})
+                audit.assert_called_once()
+
     def test_event_slug_is_strict_and_cannot_be_current(self):
         self.assertEqual(admin_event_routes._event_slug_from_data({"eventSlug": "rooftop-sept2026"}), "rooftop-sept2026")
         with self.assertRaises(ValueError):
@@ -1649,6 +1700,30 @@ class TestSmsHandlerAdditionalFlowContract(unittest.TestCase):
         send_sms.assert_called_once_with("+15025551212", "Use the garage on Main St.")
         claude.assert_not_called()
 
+    def test_jade_fallback_only_on_model_failure(self):
+        member = self._approved_member()
+        for text, mode, fallback in (("maybe", "ambiguous", "Tell me yes if you want me to hold it."),
+                                     ("what should I wear", "general", "Soon as I know.")):
+            for case in ("reply", "empty", "disabled", "model failure", "send failure"):
+                with self.subTest(mode=mode, case=case), patch.dict(os.environ, {"SMS_ENABLED": str(case != "disabled").lower()}), \
+                     patch.object(sms_handler, "get_host_phones", return_value=[]), \
+                     patch.object(sms_handler, "get_member", return_value=member), \
+                     patch.object(sms_handler, "_get_confirmed_invite", return_value=None), \
+                     patch.object(sms_handler, "_get_current_invite_status", return_value="INVITED"), \
+                     patch.object(sms_handler, "_claude", return_value="" if case == "empty" else "Reply") as model, \
+                     patch.object(sms_handler, "send_sms") as send:
+                    if case == "model failure":
+                        model.side_effect = RuntimeError("model")
+                    if case == "send failure":
+                        send.side_effect = RuntimeError("delivery")
+                    result = sms_handler._handle_message(_legacy_sms_event(text), None, verified=True)
+                    self.assertEqual(result["statusCode"], 200)
+                    model.assert_called_once_with(text, mode=mode, member=member)
+                    if case in ("empty", "disabled"):
+                        send.assert_not_called()
+                    else:
+                        send.assert_called_once_with(member["phone"], fallback if case == "model failure" else "Reply")
+
     def test_ambiguous_reply_uses_jade_ambiguous_mode(self):
         member = self._approved_member()
         with patch.dict(os.environ, {"SMS_ENABLED": "true"}), \
@@ -2220,6 +2295,25 @@ class TestExternalRuntimeCompatibilityContract(unittest.TestCase):
         self.assertNotIn('prompt-caching-2024-07-31', self.jade_source)
         self.assertIn('CLAUDE_MODEL', self.main_tf)
 
+    def test_jade_draft_request_and_venue_guard(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        draft = {'invite': 'Meet at Hall', 'dayBefore': ' Tomorrow ', 'dayOf': 'Tonight'}
+        text = '```json\n' + json.dumps(draft) + '\n```'
+        response.read.return_value = json.dumps({"content": [{"text": text}]}).encode()
+        deps = {"JADE_SYSTEM_PROMPT": "Jade", "_display_time": str, "get_secret_string": lambda _: "test-key"}
+        with patch.dict(os.environ, {"CLAUDE_MODEL": "test-model"}), \
+             patch.object(jade_service.urllib.request, "urlopen", return_value=response) as send:
+            result = jade_service.draft_template_messages({"venue": "Hall", "venueReleaseMode": "48_hours"}, deps=deps)
+        self.assertEqual(result, {"invite": "", "dayBefore": "Tomorrow", "dayOf": "Tonight"})
+        self.assertEqual(send.call_args.kwargs["timeout"], 15)
+        request = send.call_args.args[0]
+        self.assertEqual(request.get_header("X-api-key"), "test-key")
+        payload = json.loads(request.data)
+        self.assertEqual((payload["model"], payload["max_tokens"]), ("test-model", 500))
+        self.assertEqual(payload["system"], [{"type": "text", "text": "Jade", "cache_control": {"type": "ephemeral"}}])
+        self.assertIn("DRAFTING TASK", payload["messages"][0]["content"])
+
     def test_jade_runtime_request_uses_configured_model_without_legacy_beta_header(self):
         response = MagicMock()
         response.read.return_value = json.dumps({"content": [{"text": "Got you."}]}).encode("utf-8")
@@ -2235,6 +2329,9 @@ class TestExternalRuntimeCompatibilityContract(unittest.TestCase):
         self.assertEqual(text, "Got you.")
         request = urlopen.call_args.args[0]
         payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 10)
+        self.assertEqual(payload["max_tokens"], 200)
+        self.assertIn("Member message: hello", payload["messages"][0]["content"])
         self.assertEqual(payload["model"], "claude-test-configured-model")
         self.assertEqual(payload["system"][0]["cache_control"], {"type": "ephemeral"})
         headers = {k.lower(): v for k, v in request.header_items()}
@@ -2342,7 +2439,7 @@ class TestDeploymentPipelineContract(unittest.TestCase):
 
     def test_ci_runs_declared_regression_suite_before_terraform(self):
         self.assertIn("pip install -r requirements-dev.txt", self.workflow)
-        self.assertIn("bash run_step1_tests.sh", self.workflow)
+        self.assertIn("bash run_tests.sh", self.workflow)
         self.assertNotIn("aws lambda update-function-code", self.workflow)
         self.assertIn("needs: test", self.workflow)
 

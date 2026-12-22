@@ -10,25 +10,9 @@ from datetime import datetime
 from decimal import Decimal
 
 import boto3
-from sms_adapter import get_secret_string
+from sms_adapter import coerce_bool, get_secret_string
 
 logger = logging.getLogger()
-
-
-def coerce_bool(value) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    if isinstance(value, (int, float)):
-        return value != 0
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in {"true", "1", "yes", "y", "on"}:
-            return True
-        if normalized in {"false", "0", "no", "n", "off", ""}:
-            return False
-    return bool(value)
 
 
 class DecimalEncoder(json.JSONEncoder):
