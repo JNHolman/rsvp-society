@@ -26,10 +26,17 @@ Jade sends invitations and reminders and handles the questions and changes that 
 
 - When someone accepts an invitation, the application checks eligibility and available RSVP space before confirming their place.
 - When a member asks to bring a friend, the application checks the event's guest rules and reserves a place if permitted.
-- If a member removes their guest, the reservation is released. Requests for extra guests go to the host rather than being approved automatically.
+- If a member removes their guest, the reservation is released. One guest is allowed per invitation when the event permits it.
 - When a guest asks for the address, Jade uses the event's venue-release settings to determine what information she can share.
 
-I wanted Jade to feel like part of the event, while keeping decisions about membership, reservations and private information in the application or with the host. Claude handles conversational responses; the application controls and saves the guest list.
+Two examples from the [message handler](backend/lambda/sms_handler.py):
+
+| Example guest text | Jade's programmed reply | What the application does |
+| --- | --- | --- |
+| Can I bring two guests? | One guest per invite. | Enforces the guest limit. |
+| Can I book a table? | I'll have the person handling that get back to you. | Creates a request for the host. |
+
+I wanted Jade to feel like part of the event. I use [Claude](backend/lambda/jade_service.py) for conversational responses, but membership, reservations and event rules stay under the application's or the host's control.
 
 ## Running an event
 
@@ -51,18 +58,62 @@ I designed the platform around one active event at a time, with past event recor
 The difficult part is keeping the guest list accurate when several things happen at once. A member may confirm, cancel or change a +1 just as another invitation wave is being prepared.
 
 - **Consistent guest counts:** DynamoDB conditional writes, transactions and revision-aware reconciliation protect [capacity and RSVP changes](backend/lambda/invite_capacity.py) from conflicting or stale updates.
-- **Reliable invitations:** [Eligibility rules](backend/lambda/invite_logic.py) exclude members already reserved as guests. Audiences are revalidated at send time, and job claims protect against competing manual and scheduled waves.
+- **Reliable invitations:** The [invitation handler](backend/lambda/invite_handler.py) excludes members already reserved as guests from later waves. The [sender](backend/lambda/invite_sender.py) revalidates eligibility at send time; job claims prevent competing manual and scheduled waves from processing the same job.
 - **Safe retries:** Receipt and claim records reduce duplicate processing when SMS webhooks, scheduled jobs or Lambda invocations retry. [Check-in and related attendance updates](backend/lambda/attendance_store.py) are transactional.
-- **What Jade can change:** [Jade's service](backend/lambda/jade_service.py) provides the language model with event and member context. Application code enforces the rules and routes exceptions to the host.
 
 ## Architecture
 
 I chose serverless AWS services because event activity is concentrated around invitations, RSVP deadlines and event day rather than requiring servers to run continuously.
 
+```mermaid
+flowchart TD
+    Guest["Member or guest"]
+    Host["Event host"]
+    Site["Website and host dashboard<br/>Netlify frontend package"]
+    Quo["Quo SMS"]
+    Claude["Anthropic Claude"]
+
+    Guest -->|Membership request| Site
+    Host -->|Manage events and check in| Site
+    Guest <-->|Text messages| Quo
+
+    subgraph AWS["AWS"]
+        Edge["CloudFront API distribution"]
+        API["Regional API Gateway<br/>Protected by AWS WAF"]
+        Functions["Python Lambda functions<br/>Membership, events, invitations,<br/>SMS and check-in"]
+        Data[("DynamoDB<br/>Members, events and attendance")]
+        Schedule["EventBridge Scheduler"]
+        Secrets["Secrets Manager"]
+        Metrics["CloudWatch"]
+        Alerts["SNS alerts"]
+        Photos["CloudFront photo distribution"]
+        Bucket[("S3 photo storage")]
+
+        Edge --> API --> Functions
+        Functions <--> Data
+        Functions -->|Create schedules| Schedule
+        Schedule -->|Invoke| Functions
+        Functions -->|Read credentials| Secrets
+        Functions -.->|Logs and metrics| Metrics
+        API -.->|Metrics| Metrics
+        Data -.->|Metrics| Metrics
+        Metrics --> Alerts
+        Photos -->|Origin access control| Bucket
+    end
+
+    Site -->|HTTPS requests| Edge
+    Guest -->|Photo requests| Photos
+    Quo -->|Signed inbound webhooks| Edge
+    Functions -->|Send SMS| Quo
+    Functions <-->|Conversation context and response| Claude
+```
+
+The website and SMS messages use the same backend. Lambda functions apply the event rules, store guest-list changes in DynamoDB and call Claude when a conversation needs more than a fixed response. Photos have a separate delivery path.
+
 | Component | Responsibility |
 | --- | --- |
 | HTML, CSS and JavaScript (Netlify package) | Public membership request page and host dashboard. |
-| CloudFront, AWS WAF and API Gateway | HTTPS API entry point, request filtering and routing; API caching is disabled. |
+| CloudFront, AWS WAF and API Gateway | CloudFront forwards HTTPS requests to the regional API Gateway protected by AWS WAF; API caching is disabled. |
 | Python / AWS Lambda | Membership, invitations, SMS conversations, events and check-in. |
 | DynamoDB | Member profiles, events, invitations, confirmations, guests and attendance history. On-demand capacity supports variable activity. |
 | EventBridge Scheduler | Scheduled invitation waves, reminders and follow-ups. |
