@@ -7,6 +7,7 @@ from botocore.exceptions import ClientError
 from boto3.dynamodb.types import TypeSerializer
 from admin_shared import coerce_bool
 from capacity_policy import expected_show_rate
+from invite_logic import wave_capacity_inputs
 
 
 def reserve_invite(invites, members, item: dict, expected_status: str | None = None) -> None:
@@ -88,62 +89,18 @@ def _get_members_for_locked_phones(phones: list[str], members_t, *, calc_tier, l
     return eligible
 
 
-def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict):
-    ACTION_INVITE_SENT = deps['ACTION_INVITE_SENT']
-    MANUAL_WAVE_NUMBER = deps['MANUAL_WAVE_NUMBER']
-    _RETRYABLE_STATUSES_IMPORTED = deps['_RETRYABLE_STATUSES_IMPORTED']
+def _select_recipients(body, event_id, current_event, capacity, wave_number, wave_size, deps):
     _apply_audience_filters = deps['_apply_audience_filters']
     _event_promotion_geography = deps['_event_promotion_geography']
-    _assert_formal_wave_available = deps['_assert_formal_wave_available']
     _build_invite_list = deps['_build_invite_list']
-    _build_sms_message = deps['_build_sms_message']
-    _execute_confirmed_update = deps['_execute_confirmed_update']
     _get_analytics = deps['_get_analytics']
     _get_approved_members = deps['_get_approved_members']
     _get_existing_invited_phones = deps['_get_existing_invited_phones']
-    _get_next_wave_number = deps['_get_next_wave_number']
-    _invite_message_metadata = deps['_invite_message_metadata']
-    _invites_table = deps['_invites_table']
-    _now_iso = deps['_now_iso']
-    _resolve_active_invitable_event = deps['_resolve_active_invitable_event']
     _resolve_wave_capacity = deps['_resolve_wave_capacity']
-    _update_job = deps['_update_job']
-    _validate_initial_invite_text = deps['_validate_initial_invite_text']
-    coerce_bool = deps['coerce_bool']
-    log_action = deps['log_action']
     members_table = deps['members_table']
     normalize_phone = deps['normalize_phone']
-    send_sms = deps['send_sms']
     logger = deps['logger']
     calc_tier = deps['calc_tier']
-    """Core blast execution — extracted from handle_send for async use."""
-    event_id   = (body.get("eventId") or "").strip()
-
-    # Guard: active event must match submitted eventId before sending
-    try:
-        current_ev = _resolve_active_invitable_event(event_id)
-    except ValueError:
-        raise
-    except Exception:
-        logger.exception("invite: failed to check event state before blast event=%s", event_id)
-        raise ValueError("Could not verify event state — blast aborted")
-
-    if coerce_bool(body.get("confirmedUpdate", False)):
-        _execute_confirmed_update(body, current_ev, token, job_id)
-        return
-
-    capacity   = int(body.get("capacity") or 0)
-    wave_number = int(body.get("waveNumber") or 0)
-    if wave_number < 1:
-        wave_number = MANUAL_WAVE_NUMBER if coerce_bool(body.get("manualSend", False)) else _get_next_wave_number(event_id)
-    if wave_number > 0:
-        _assert_formal_wave_available(wave_number)
-    wave_size   = int(body.get("waveSize") or 0)
-    removed_phones = body.get("removedPhones") or []
-    message_override = (body.get("messageOverride") or "").strip()
-    _validate_initial_invite_text(message_override or (current_ev.get("invite_template") or ""), current_ev)
-
-    # selected_phones: normalize each phone, skip malformed ones rather than crashing the send
     raw_phones = body.get("phones") or []
     selected_phones = []
     for p in raw_phones:
@@ -153,7 +110,6 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
             except ValueError:
                 logger.warning("handle_send: skipping malformed phone in selected list (length=%d)", len(str(p)))
 
-    # Fix #29: validate these server-side — don't trust client values
     try:
         female_pct   = int(body.get("femalePercent") or 60)
     except (ValueError, TypeError):
@@ -164,30 +120,14 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
     if not event_id or capacity < 1:
         raise ValueError("eventId and capacity required")
 
-    progress = body.get("_continuationProgress") or {}
     is_server_continuation = bool(body.get("_serverContinuation"))
-
-    # Fix C5: wave 2+ must use live analytics to compute effective_capacity,
-    # matching exactly what handle_preview showed the admin.
-    # Initial send resolves the full wave once. Later invocations only batch-read
-    # the locked remainder; reserve_invite still checks current consent/status and
-    # atomically rejects an invite row that already exists.
+    # Resolve a wave once. Continuations only read the locked remainder.
     existing_invites = set() if is_server_continuation else _get_existing_invited_phones(event_id)
 
     if wave_number >= 2 and not wave_size:
         analytics = _get_analytics(event_id)
-        confirmed_count = analytics.get("confirmedHeadcount", analytics.get("confirmed", 0) + analytics.get("plusOneRisk", 0))
-        actual_confirm_rate = analytics.get("confirmRate")
-        actual_show_rate = expected_show_rate(current_ev)
-        responses = analytics.get("confirmed", 0) + analytics.get("declined", 0)
-        effective_capacity = _resolve_wave_capacity(
-            capacity, wave_number, wave_size,
-            confirmed=confirmed_count,
-            already_invited=len(existing_invites),
-            actual_confirm_rate=actual_confirm_rate,
-            actual_show_rate=actual_show_rate,
-            responses=responses,
-        )
+        inputs = wave_capacity_inputs(analytics, len(existing_invites), expected_show_rate(current_event))
+        effective_capacity = _resolve_wave_capacity(capacity, wave_number, wave_size, **inputs)
     else:
         effective_capacity = _resolve_wave_capacity(capacity, wave_number, wave_size)
 
@@ -195,16 +135,12 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
         selected_members = _get_members_for_locked_phones(
             selected_phones, members_table(), calc_tier=calc_tier, logger=logger
         )
-        result = {"members": selected_members, "summary": {}}
-    else:
-        approved_members = _get_approved_members()
-        available_members = [m for m in approved_members if m.get("phone") not in existing_invites]
+        return selected_members, effective_capacity
 
-    if not (is_server_continuation and selected_phones) and selected_phones:
-        # The preview-selected phone list is authoritative. Re-check only hard
-        # safety gates (approval / STOP / explicit smsOptIn false / already
-        # invited) via _get_approved_members + existing_invites. Do not re-run
-        # mutable audience filters such as market, tier, gender, or search text.
+    approved_members = _get_approved_members()
+    available_members = [m for m in approved_members if m.get("phone") not in existing_invites]
+    if selected_phones:
+        # Keep preview order while rechecking approval, consent and existing invites.
         full_member_map = {}
         for member in available_members:
             raw_phone = member.get("phone")
@@ -215,21 +151,18 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
             except ValueError:
                 continue
         selected_members = [full_member_map[p] for p in selected_phones if p in full_member_map]
-        result = {"members": selected_members, "summary": {}}
-    elif not (is_server_continuation and selected_phones):
-        if not _event_promotion_geography(current_ev):
+    else:
+        if not _event_promotion_geography(current_event):
             raise ValueError("Event ZIP code and promotion radius are required before building an invite audience")
-        members_list = _apply_audience_filters(available_members, body.get("audienceFilters") or {}, current_ev)
-        result = _build_invite_list(members_list, effective_capacity, female_pct, removed_phones, wave_number)
+        members_list = _apply_audience_filters(available_members, body.get("audienceFilters") or {}, current_event)
+        result = _build_invite_list(members_list, effective_capacity, female_pct, body.get("removedPhones") or [], wave_number)
         selected_members = result["members"]
+    return selected_members, effective_capacity
 
-    # Bound one Lambda execution so pacing/retries cannot consume the full timeout.
-    # Any remainder is self-invoked on the same job with cumulative progress.
+
+def _invite_chunk(selected_members, normalize_phone):
+    # Three provider attempts per recipient must fit the Lambda timeout.
     try:
-        # Each invitation can make up to three provider attempts. Quo requests
-        # may each take 15 seconds, plus rate-limit backoff, so a 250-recipient
-        # batch can exceed the Lambda's 300-second timeout by hours. Four keeps
-        # the worst provider-wait bound under four minutes with room for DDB.
         max_per_invocation = min(4, max(1, int(os.getenv("INVITE_MAX_PER_INVOCATION", "4"))))
     except (TypeError, ValueError):
         max_per_invocation = 4
@@ -244,18 +177,79 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
             remainder_phones.append(normalize_phone(raw_phone))
         except ValueError:
             continue
+    return selected_members, remainder_phones
 
-    current_event = current_ev
+
+def _reserve_recipient(invites_t, members_t, new_invite_item, retryable, logger):
+    phone = new_invite_item["phone"]
+    event_id = new_invite_item["eventId"]
+    try:
+        reserve_invite(invites_t, members_t, new_invite_item)
+    except ClientError as ce:
+        if ce.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        # Row exists — check if it's a retryable status or a real invite
+        try:
+            existing = invites_t.get_item(
+                Key={"eventId": event_id, "phone": phone},
+                ProjectionExpression="#s",
+                ExpressionAttributeNames={"#s": "status"},
+            ).get("Item", {})
+            existing_status = (existing.get("status") or "").upper()
+        except Exception:
+            existing_status = "INVITED"  # assume real invite if lookup fails
+        if existing_status not in retryable:
+            return False
+        reserve_invite(invites_t, members_t, new_invite_item, existing_status)
+        logger.info(
+            "invite: overwrote %s row with fresh INVITED phone=...%s",
+            existing_status, phone[-4:],
+        )
+    return True
+
+
+def _send_invitation(phone, message, send_sms, logger):
+    for attempt in range(3):
+        try:
+            msg_id = send_sms(phone, message)
+            return True, msg_id
+        except RuntimeError as sms_err:
+            err_str = str(sms_err)
+            if "429" in err_str or "rate" in err_str.lower():
+                wait = (attempt + 1) * 1.5
+                logger.warning(
+                    "invite send rate limited, waiting %.1fs phone=...%s attempt=%d",
+                    wait, phone[-4:], attempt + 1,
+                )
+                time.sleep(wait)
+                continue
+            logger.exception(
+                "invite send non-retryable error phone=...%s — will mark FAILED",
+                phone[-4:],
+            )
+            break
+    return False, None
+
+
+def _deliver_chunk(selected_members, current_event, event_id, wave_number, job_id, message_override, deps):
+    _build_sms_message = deps['_build_sms_message']
+    _invite_message_metadata = deps['_invite_message_metadata']
+    _invites_table = deps['_invites_table']
+    _now_iso = deps['_now_iso']
+    members_table = deps['members_table']
+    normalize_phone = deps['normalize_phone']
+    send_sms = deps['send_sms']
+    logger = deps['logger']
     invites_t = _invites_table()
     members_t = members_table()
     now = _now_iso()
 
     sms_enabled = (os.getenv("SMS_ENABLED", "false") or "").lower() == "true"
-    message_meta = _invite_message_metadata(current_ev, message_override)
+    message_meta = _invite_message_metadata(current_event, message_override)
     sent            = 0
     failed          = 0
     invites_written = 0
-    already_invited = 0   # initialized here, incremented when member already has real invite
+    already_invited = 0
 
     for m in selected_members:
         phone = normalize_phone(m.get("phone", ""))
@@ -263,9 +257,6 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
             continue
 
         try:
-            # Statuses that should NOT block a new invite attempt
-            _RETRYABLE_STATUSES = _RETRYABLE_STATUSES_IMPORTED  # centralized in member_store
-
             new_invite_item = {
                 "eventId":    event_id,
                 "phone":      phone,
@@ -283,72 +274,16 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
                 "smsSendStatus": "PENDING",
                 **message_meta,
             }
-
-            try:
-                reserve_invite(invites_t, members_t, new_invite_item)
-                invites_written += 1
-            except ClientError as ce:
-                if ce.response["Error"]["Code"] != "ConditionalCheckFailedException":
-                    raise
-                # Row exists — check if it's a retryable status or a real invite
-                try:
-                    existing = invites_t.get_item(
-                        Key={"eventId": event_id, "phone": phone},
-                        ProjectionExpression="#s",
-                        ExpressionAttributeNames={"#s": "status"},
-                    ).get("Item", {})
-                    existing_status = (existing.get("status") or "").upper()
-                except Exception:
-                    existing_status = "INVITED"  # assume real invite if lookup fails
-
-                if existing_status in _RETRYABLE_STATUSES:
-                    # Previous attempt never reached them — overwrite with fresh invite
-                    reserve_invite(invites_t, members_t, new_invite_item, existing_status)
-                    invites_written += 1
-                    logger.info(
-                        "invite: overwrote %s row with fresh INVITED phone=...%s",
-                        existing_status, phone[-4:],
-                    )
-                else:
-                    # Genuinely already invited — skip silently, track count
-                    already_invited += 1
-                    continue
-
-            sms_succeeded = False
+            if not _reserve_recipient(invites_t, members_t, new_invite_item, deps["_RETRYABLE_STATUSES_IMPORTED"], logger):
+                already_invited += 1
+                continue
+            invites_written += 1
             if sms_enabled:
                 message = _build_sms_message(m, current_event, message_override)
-                msg_id = None
-                for attempt in range(3):
-                    try:
-                        msg_id = send_sms(phone, message)
-                        sent += 1
-                        sms_succeeded = True
-                        break
-                    except RuntimeError as sms_err:
-                        err_str = str(sms_err)
-                        if "429" in err_str or "rate" in err_str.lower():
-                            wait = (attempt + 1) * 1.5
-                            logger.warning(
-                                "invite send rate limited, waiting %.1fs phone=...%s attempt=%d",
-                                wait, phone[-4:], attempt + 1,
-                            )
-                            time.sleep(wait)
-                            continue
-                        # BUG-1 fix: a non-rate-limit send error must NOT raise out of the loop.
-                        # Raising left the invite row stuck at INVITED, after which the member was
-                        # skipped on every retry and excluded from future waves (silently dropped).
-                        # Stop retrying this number; the post-loop check marks it FAILED so the
-                        # retryable-status path re-sends a fresh invite on the next wave/run.
-                        logger.exception(
-                            "invite send non-retryable error phone=...%s — will mark FAILED",
-                            phone[-4:],
-                        )
-                        break
-
-                # Post-loop: if no attempt succeeded (rate-limit exhausted OR non-retryable error),
-                # mark the row FAILED. FAILED is in the retryable set, so the member is recoverable
-                # and is never stranded at INVITED-without-SMS.
-                if not sms_succeeded:
+                sms_succeeded, msg_id = _send_invitation(phone, message, send_sms, logger)
+                if sms_succeeded:
+                    sent += 1
+                else:
                     failed += 1
                     logger.error("invite send failed phone=...%s — marking FAILED", phone[-4:])
                     try:
@@ -373,34 +308,27 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
                     except Exception:
                         logger.exception("invite send: failed to store msg_id phone=...%s", phone[-4:])
                 time.sleep(0.25)
-            else:
-                sms_succeeded = True  # SMS disabled, invite row is still valid
+                if not sms_succeeded:
+                    continue
 
-            # Only increment invitedCount after the invite row is written and SMS succeeded.
-            # This prevents count drift when sends fail and rows get cleaned up.
-            if sms_succeeded:
-                # Quo accepting the SMS is the primary operation. invitedCount is
-                # secondary bookkeeping and must never erase/reopen a delivered invite.
-                try:
-                    members_t.update_item(
-                        Key={"phone": phone},
-                        UpdateExpression="SET invitedCount = if_not_exists(invitedCount, :zero) + :one, lastSeenAt = :now",
-                        ExpressionAttributeValues={":zero": 0, ":one": 1, ":now": now, ":approved": "APPROVED"},
-                        ExpressionAttributeNames={"#s": "status"},
-                        ConditionExpression="attribute_exists(phone) AND #s = :approved",
-                    )
-                except Exception:
-                    logger.exception(
-                        "invite send: SMS succeeded but invitedCount update failed phone=...%s",
-                        phone[-4:],
-                    )
+            # Bookkeeping failure must never reopen an accepted invitation.
+            try:
+                members_t.update_item(
+                    Key={"phone": phone},
+                    UpdateExpression="SET invitedCount = if_not_exists(invitedCount, :zero) + :one, lastSeenAt = :now",
+                    ExpressionAttributeValues={":zero": 0, ":one": 1, ":now": now, ":approved": "APPROVED"},
+                    ExpressionAttributeNames={"#s": "status"},
+                    ConditionExpression="attribute_exists(phone) AND #s = :approved",
+                )
+            except Exception:
+                logger.exception(
+                    "invite send: SMS succeeded but invitedCount update failed phone=...%s",
+                    phone[-4:],
+                )
 
         except Exception:
             failed += 1
             logger.exception("invite send failed event=%s phone=...%s", event_id, phone[-4:])
-            # Delete the invite row so a re-run of the blast can retry this member.
-            # invitedCount has NOT been incremented yet (it only increments after
-            # successful send), so cleanup is clean — no counter drift.
             try:
                 invites_t.delete_item(
                     Key={"eventId": event_id, "phone": phone},
@@ -411,18 +339,88 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
             except Exception:
                 logger.exception("invite send: failed to clean up invite row phone=...%s", phone[-4:])
             continue
-
-    result["summary"]["waveNumber"] = wave_number
-    result["summary"]["waveSize"]   = effective_capacity
-
-    cumulative = {
-        "queued": int(progress.get("queued") or 0) + len(selected_members),
-        "invitesWritten": int(progress.get("invitesWritten") or 0) + invites_written,
-        "smsSent": int(progress.get("smsSent") or 0) + sent,
-        "failed": int(progress.get("failed") or 0) + failed,
-        "alreadyInvited": int(progress.get("alreadyInvited") or 0) + already_invited,
+    return {
+        "queued": len(selected_members), "invitesWritten": invites_written,
+        "smsSent": sent, "failed": failed, "alreadyInvited": already_invited,
     }
 
+
+def _schedule_followups(current_event, event_id, body, wave_number, completion, deps):
+    if wave_number not in (1, 2, 3) or completion["smsSent"] <= 0:
+        return
+    logger = deps["logger"]
+    schedule_auto_wave = deps.get("_schedule_auto_wave")
+    if callable(schedule_auto_wave) and wave_number in (1, 2) and not deps["coerce_bool"](body.get("manualSend", False)):
+        try:
+            schedule_result = schedule_auto_wave(
+                current_event,
+                wave_number,
+                female_percent=int(body.get("femalePercent") or 60),
+                audience_filters=body.get("audienceFilters") or {},
+            )
+            completion.update({
+                "autoWaveStatus": "SCHEDULED" if schedule_result.get("scheduled") else "SKIPPED",
+                "autoWaveNumber": wave_number + 1,
+                "autoWaveAt": schedule_result.get("responseWindowHours"),
+                "autoWaveReason": schedule_result.get("reason", ""),
+            })
+        except Exception as exc:
+            logger.exception("auto_wave_failed stage=schedule event=%s wave=%d", event_id, wave_number)
+            completion.update({"autoWaveStatus": "FAILED", "autoWaveError": str(exc)[:300]})
+
+    from followups import schedule
+    try:
+        completion["responseFollowupScheduled"] = schedule(current_event, 'wave', wave_number, after_hours=72)
+    except Exception as exc:
+        logger.exception("response follow-up could not be scheduled")
+        completion["responseFollowupError"] = str(exc)[:200]
+
+
+def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict):
+    ACTION_INVITE_SENT = deps['ACTION_INVITE_SENT']
+    MANUAL_WAVE_NUMBER = deps['MANUAL_WAVE_NUMBER']
+    _assert_formal_wave_available = deps['_assert_formal_wave_available']
+    _execute_confirmed_update = deps['_execute_confirmed_update']
+    _get_next_wave_number = deps['_get_next_wave_number']
+    _now_iso = deps['_now_iso']
+    _resolve_active_invitable_event = deps['_resolve_active_invitable_event']
+    _update_job = deps['_update_job']
+    _validate_initial_invite_text = deps['_validate_initial_invite_text']
+    coerce_bool = deps['coerce_bool']
+    log_action = deps['log_action']
+    normalize_phone = deps['normalize_phone']
+    logger = deps['logger']
+    event_id   = (body.get("eventId") or "").strip()
+
+    # Guard: active event must match submitted eventId before sending
+    try:
+        current_event = _resolve_active_invitable_event(event_id)
+    except ValueError:
+        raise
+    except Exception:
+        logger.exception("invite: failed to check event state before blast event=%s", event_id)
+        raise ValueError("Could not verify event state — blast aborted")
+
+    if coerce_bool(body.get("confirmedUpdate", False)):
+        _execute_confirmed_update(body, current_event, token, job_id)
+        return
+
+    capacity   = int(body.get("capacity") or 0)
+    wave_number = int(body.get("waveNumber") or 0)
+    if wave_number < 1:
+        wave_number = MANUAL_WAVE_NUMBER if coerce_bool(body.get("manualSend", False)) else _get_next_wave_number(event_id)
+    if wave_number > 0:
+        _assert_formal_wave_available(wave_number)
+    wave_size = int(body.get("waveSize") or 0)
+    message_override = (body.get("messageOverride") or "").strip()
+    _validate_initial_invite_text(message_override or (current_event.get("invite_template") or ""), current_event)
+    selected_members, effective_capacity = _select_recipients(
+        body, event_id, current_event, capacity, wave_number, wave_size, deps
+    )
+    chunk, remainder_phones = _invite_chunk(selected_members, normalize_phone)
+    progress = body.get("_continuationProgress") or {}
+    counts = _deliver_chunk(chunk, current_event, event_id, wave_number, job_id, message_override, deps)
+    cumulative = {key: int(progress.get(key) or 0) + count for key, count in counts.items()}
     if remainder_phones:
         continuation_body = dict(body)
         continuation_body["phones"] = remainder_phones
@@ -512,31 +510,5 @@ def execute_send(body: dict, origin: str, token: str, job_id: str, *, deps: dict
         "message": "Invite send complete",
     }
 
-    schedule_auto_wave = deps.get("_schedule_auto_wave")
-    if (callable(schedule_auto_wave) and wave_number in (1, 2) and cumulative["smsSent"] > 0
-            and not coerce_bool(body.get("manualSend", False))):
-        try:
-            schedule_result = schedule_auto_wave(
-                current_event,
-                wave_number,
-                female_percent=int(body.get("femalePercent") or 60),
-                audience_filters=body.get("audienceFilters") or {},
-            )
-            completion.update({
-                "autoWaveStatus": "SCHEDULED" if schedule_result.get("scheduled") else "SKIPPED",
-                "autoWaveNumber": wave_number + 1,
-                "autoWaveAt": schedule_result.get("responseWindowHours"),
-                "autoWaveReason": schedule_result.get("reason", ""),
-            })
-        except Exception as exc:
-            logger.exception("auto_wave_failed stage=schedule event=%s wave=%d", event_id, wave_number)
-            completion.update({"autoWaveStatus": "FAILED", "autoWaveError": str(exc)[:300]})
-
-    if wave_number in (1, 2, 3) and cumulative["smsSent"] > 0:
-        from followups import schedule
-        try:
-            completion["responseFollowupScheduled"] = schedule(current_event, 'wave', wave_number, after_hours=72)
-        except Exception as exc:
-            logger.exception("response follow-up could not be scheduled")
-            completion["responseFollowupError"] = str(exc)[:200]
+    _schedule_followups(current_event, event_id, body, wave_number, completion, deps)
     _update_job(job_id, completion)

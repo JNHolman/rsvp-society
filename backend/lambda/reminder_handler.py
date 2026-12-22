@@ -665,105 +665,250 @@ def _cors_headers(origin=None):
     }
 
 
-def handler(event, context):
-    """
-    Triggered by:
-    1. EventBridge Scheduler one-time event (automatic)
-    2. API Gateway POST /admin/invite/reminder (manual blast)
-    """
+_REMINDER_ALLOWED_STATES = {"LIVE"}
+
+
+def _manual_reminder(event):
+    headers = event.get("headers") or {}
+    origin  = headers.get("origin") or headers.get("Origin") or ""
+    method  = (
+        event.get("httpMethod") or
+        event.get("requestContext", {}).get("http", {}).get("method", "")
+    ).upper()
+
+    if method == "OPTIONS":
+        return {"statusCode": 200, "headers": _cors_headers(origin), "body": "{}"}
+
+    body = json.loads(event.get("body") or "{}")
+
+    token    = headers.get("x-admin-token") or headers.get("X-Admin-Token") or ""
+    expected = get_secret_string(os.getenv("ADMIN_TOKEN_SECRET_ID", "rsvp/admin-token"))
     try:
-        if event.get("source") == "rsvp.followup" and not event.get("httpMethod") and not event.get("requestContext"):
+        j = json.loads(expected)
+        if isinstance(j, dict):
+            expected = j.get("token", expected)
+    except Exception:
+        pass
+
+    if not token or not hmac.compare_digest(token, expected):
+        return {
+            "statusCode": 401,
+            "headers": _cors_headers(origin),
+            "body": json.dumps({"ok": False, "error": "unauthorized"}),
+        }
+
+    current_event = _get_current_event()
+    if not current_event:
+        return {
+            "statusCode": 400,
+            "headers": _cors_headers(origin),
+            "body": json.dumps({"ok": False, "error": "No current event"}),
+        }
+
+    # Lifecycle guard — reminders only send for active events
+    ev_state = (current_event.get("event_status") or "DRAFT").upper()
+    if ev_state not in _REMINDER_ALLOWED_STATES:
+        return {
+            "statusCode": 400,
+            "headers": _cors_headers(origin),
+            "body": json.dumps({
+                "ok": False,
+                "error": f"Cannot send reminders — event is {ev_state}. "
+                         f"Event must be Live to send reminders."
+            }),
+        }
+
+    manual_timing = str(body.get("timing") or "").strip().lower()
+    if manual_timing in {"day_before", "day_of"}:
+        is_day_of = manual_timing == "day_of"
+    elif "is_day_of" in body:
+        is_day_of = coerce_bool(body["is_day_of"])
+    else:
+        return {
+            "statusCode": 400,
+            "headers": _cors_headers(origin),
+            "body": json.dumps({"ok": False, "error": "timing (day_before/day_of) or is_day_of (true/false) required"}),
+        }
+
+    custom_message = str(body.get("custom_message") or "").strip() or None
+    if custom_message:
+        result = _start_manual_reminder_job(
+            current_event,
+            is_day_of=is_day_of,
+            custom_message=custom_message,
+            token=token,
+        )
+        status = 202 if result.get("queued") else 200
+    else:
+        result = send_reminders(
+            current_event,
+            is_day_of=is_day_of,
+            token=token,
+            continuation_context=_reminder_continuation_context(current_event, is_day_of),
+        )
+        status = 200
+    return {"statusCode": status, "headers": _cors_headers(origin), "body": json.dumps({"ok": True, **result})}
+
+
+def _continue_reminder(event, current_event):
+    timing = str(event.get("timing") or "").strip().lower()
+    if timing not in {"day_before", "day_of"}:
+        return {"ok": True, "skipped": True, "reason": "invalid continuation timing"}
+    is_day_of = timing == "day_of"
+    expected_slug = str(event.get("eventSlug") or "").strip()
+    target_hour, target_minute = _scheduled_target_time(current_event, is_day_of)
+    valid = (
+        expected_slug == resolve_event_slug(current_event)
+        and str(event.get("expectedDate") or "") == normalize_event_date(str(current_event.get("date") or ""))
+        and str(event.get("expectedSendTime") or "") == f"{target_hour:02d}:{target_minute:02d}"
+        and str(event.get("expectedTimezone") or "") == _event_timezone_name(current_event)
+        and str(event.get("expectedReminderTiming") or "manual").strip().lower()
+            == str(current_event.get("reminderTiming") or "manual").strip().lower()
+        and isinstance(event.get("continuationPhoneKeys"), list)
+    )
+    if not valid:
+        logger.info("reminder_handler: stale continuation for %s — skipping", expected_slug or "<missing>")
+        return {"ok": True, "skipped": True, "reason": "stale continuation"}
+    result = send_reminders(
+        current_event,
+        is_day_of=is_day_of,
+        phone_keys=event["continuationPhoneKeys"],
+        continuation_context=_reminder_continuation_context(current_event, is_day_of),
+    )
+    return {"ok": True, **result}
+
+
+def _scheduler_matches(event, current_event, event_date_str, is_day_of):
+    expected_slug = str(event.get("eventSlug") or "").strip()
+    active_slug = resolve_event_slug(current_event)
+    expected_date = str(event.get("expectedDate") or "").strip()
+    expected_time = str(event.get("expectedSendTime") or "").strip()
+    expected_tz = str(event.get("expectedTimezone") or "").strip()
+    target_hour, target_minute = _scheduled_target_time(current_event, is_day_of)
+    current_time = f"{target_hour:02d}:{target_minute:02d}"
+    if not is_day_of and venue_mode(current_event) == "48_hours":
+        current_time = (event_start(current_event).astimezone(timezone.utc) - timedelta(hours=48)).astimezone(ZoneInfo(_event_timezone_name(current_event))).strftime("%H:%M")
+    current_date = normalize_event_date(event_date_str)
+    current_tz = _event_timezone_name(current_event)
+    return not (
+        not expected_slug
+        or expected_slug != active_slug
+        or (expected_date and expected_date != current_date)
+        or (expected_time and expected_time != current_time)
+        or (expected_tz and expected_tz != current_tz)
+        or (event.get("expectedVenueReleaseMode") and event["expectedVenueReleaseMode"] != venue_mode(current_event))
+        or (event.get("expectedStartTime") and event["expectedStartTime"] != current_event.get("startTime"))
+    )
+
+
+def _check_reminder_window(current_event, event_date, is_day_of, trigger_timing):
+    zone = _event_zoneinfo(current_event)
+    local_now = datetime.now(zone)
+    local_today = local_now.date()
+    target_hour, target_minute = _scheduled_target_time(current_event, is_day_of)
+    expected_fire_date = event_date if is_day_of else event_date - timedelta(days=1)
+
+    if not is_day_of and venue_mode(current_event) == "48_hours":
+        release = (event_start(current_event).astimezone(timezone.utc) - timedelta(hours=48)).astimezone(zone)
+        expected_fire_date = release.date()
+        target_hour, target_minute = release.hour, release.minute
+
+    if local_today != expected_fire_date:
+        logger.info(
+            "reminder_handler: local_today=%s expected_fire=%s tz=%s — skipping",
+            local_today.isoformat(), expected_fire_date.isoformat(), _event_timezone_name(current_event),
+        )
+        return {"ok": True, "skipped": True, "reason": "not the right day"}
+
+    if not _within_scheduled_window(local_now, target_hour, target_minute, window_minutes=5):
+        logger.info(
+            "reminder_handler: local_time=%s target_time=%02d:%02d tz=%s trigger=%s — skipping",
+            local_now.strftime("%H:%M"), target_hour, target_minute, _event_timezone_name(current_event), trigger_timing,
+        )
+        return {"ok": True, "skipped": True, "reason": "not the right minute"}
+    return None
+
+
+def _scheduled_reminder(event, current_event, source):
+    reminder_timing = current_event.get("reminderTiming", "manual")
+    if reminder_timing == "manual":
+        logger.info("reminder_handler: timing=manual — skipping scheduled trigger")
+        return {"ok": True, "skipped": True}
+
+    event_date_str = (current_event.get("date") or "").strip()
+    if not event_date_str:
+        logger.warning("reminder_handler: no event date set — skipping")
+        return {"ok": True, "skipped": True, "reason": "no event date"}
+
+    try:
+        event_date = datetime.strptime(normalize_event_date(event_date_str), "%Y-%m-%d").date()
+    except ValueError:
+        logger.warning("reminder_handler: unparseable date '%s' — skipping", event_date_str)
+        return {"ok": True, "skipped": True, "reason": "unparseable date"}
+
+    trigger_timing = str(event.get("timing") or "").strip().lower()
+
+    if reminder_timing == "both":
+        if trigger_timing in {"day_before", "day_of"}:
+            is_day_of = trigger_timing == "day_of"
+        else:
+            zone = _event_zoneinfo(current_event)
+            local_now = datetime.now(zone)
+            local_today = local_now.date()
+            before_hour, before_minute = _scheduled_target_time(current_event, False)
+            dayof_hour, dayof_minute = _scheduled_target_time(current_event, True)
+            if local_today == (event_date - timedelta(days=1)) and _within_scheduled_window(local_now, before_hour, before_minute):
+                is_day_of = False
+                logger.info("reminder_handler: inferred day_before trigger for timing=both")
+            elif local_today == event_date and _within_scheduled_window(local_now, dayof_hour, dayof_minute):
+                is_day_of = True
+                logger.info("reminder_handler: inferred day_of trigger for timing=both")
+            else:
+                logger.info("reminder_handler: timing=both and trigger timing missing outside eligible windows — skipping")
+                return {"ok": True, "skipped": True, "reason": "missing trigger timing"}
+    elif reminder_timing in ("day_before", "day_of"):
+        if trigger_timing and trigger_timing != reminder_timing:
+            logger.info("reminder_handler: trigger=%s but event timing=%s — skipping", trigger_timing, reminder_timing)
+            return {"ok": True, "skipped": True, "reason": "wrong trigger timing"}
+        is_day_of = reminder_timing == "day_of"
+    else:
+        logger.info("reminder_handler: unsupported timing=%s — skipping", reminder_timing)
+        return {"ok": True, "skipped": True, "reason": "unsupported timing"}
+
+    # Scheduler retries can arrive outside the polling window. Verify the saved schedule instead.
+    kwargs = {}
+    if source == "scheduler":
+        if not _scheduler_matches(event, current_event, event_date_str, is_day_of):
+            logger.info("reminder_handler: stale scheduler invocation — skipping")
+            return {"ok": True, "skipped": True, "reason": "stale schedule"}
+        kwargs["phone_keys"] = event.get("continuationPhoneKeys")
+    else:
+        skipped = _check_reminder_window(current_event, event_date, is_day_of, trigger_timing)
+        if skipped:
+            return skipped
+
+    result = send_reminders(
+        current_event,
+        is_day_of=is_day_of,
+        token="",
+        continuation_context=_reminder_continuation_context(current_event, is_day_of),
+        **kwargs,
+    )
+    logger.info(
+        "reminder_handler: scheduled blast sent=%s failed=%s skippedAlreadySent=%s",
+        result["sent"], result["failed"], result["skippedAlreadySent"],
+    )
+    return {"ok": True, **result}
+
+
+def handler(event, context):
+    try:
+        if event.get("httpMethod") or event.get("requestContext"):
+            return _manual_reminder(event)
+        if event.get("source") == "rsvp.followup":
             from followups import handle
             return handle(event, send_sms=send_sms)
-        if event.get("httpMethod") or event.get("requestContext"):
-            headers = event.get("headers") or {}
-            origin  = headers.get("origin") or headers.get("Origin") or ""
-            method  = (
-                event.get("httpMethod") or
-                event.get("requestContext", {}).get("http", {}).get("method", "")
-            ).upper()
 
-            if method == "OPTIONS":
-                return {"statusCode": 200, "headers": _cors_headers(origin), "body": "{}"}
-
-            body = json.loads(event.get("body") or "{}")
-
-            token    = headers.get("x-admin-token") or headers.get("X-Admin-Token") or ""
-            expected = get_secret_string(os.getenv("ADMIN_TOKEN_SECRET_ID", "rsvp/admin-token"))
-            try:
-                j = json.loads(expected)
-                if isinstance(j, dict):
-                    expected = j.get("token", expected)
-            except Exception:
-                pass
-
-            if not token or not hmac.compare_digest(token, expected):
-                return {
-                    "statusCode": 401,
-                    "headers": _cors_headers(origin),
-                    "body": json.dumps({"ok": False, "error": "unauthorized"}),
-                }
-
-            current_event = _get_current_event()
-            if not current_event:
-                return {
-                    "statusCode": 400,
-                    "headers": _cors_headers(origin),
-                    "body": json.dumps({"ok": False, "error": "No current event"}),
-                }
-
-            # Lifecycle guard — reminders only send for active events
-            ev_state = (current_event.get("event_status") or "DRAFT").upper()
-            REMINDER_ALLOWED_STATES = {"LIVE"}
-            if ev_state not in REMINDER_ALLOWED_STATES:
-                return {
-                    "statusCode": 400,
-                    "headers": _cors_headers(origin),
-                    "body": json.dumps({
-                        "ok": False,
-                        "error": f"Cannot send reminders — event is {ev_state}. "
-                                 f"Event must be Live to send reminders."
-                    }),
-                }
-
-            manual_timing = str(body.get("timing") or "").strip().lower()
-            if manual_timing in {"day_before", "day_of"}:
-                is_day_of = manual_timing == "day_of"
-            elif "is_day_of" in body:
-                is_day_of = coerce_bool(body["is_day_of"])
-            else:
-                return {
-                    "statusCode": 400,
-                    "headers": _cors_headers(origin),
-                    "body": json.dumps({"ok": False, "error": "timing (day_before/day_of) or is_day_of (true/false) required"}),
-                }
-
-            custom_message = str(body.get("custom_message") or "").strip() or None
-            if custom_message:
-                result = _start_manual_reminder_job(
-                    current_event,
-                    is_day_of=is_day_of,
-                    custom_message=custom_message,
-                    token=token,
-                )
-                return {
-                    "statusCode": 202 if result.get("queued") else 200,
-                    "headers": _cors_headers(origin),
-                    "body": json.dumps({"ok": True, **result}),
-                }
-            result = send_reminders(
-                current_event,
-                is_day_of=is_day_of,
-                token=token,
-                continuation_context=_reminder_continuation_context(current_event, is_day_of),
-            )
-            return {
-                "statusCode": 200,
-                "headers": _cors_headers(origin),
-                "body": json.dumps({"ok": True, **result}),
-            }
-
-        # Scheduled trigger
         current_event = _get_current_event()
         if not current_event:
             logger.info("reminder_handler: no current event — skipping")
@@ -771,168 +916,15 @@ def handler(event, context):
 
         # Lifecycle guard — never fire scheduled reminders for inactive events
         sched_ev_state = (current_event.get("event_status") or "DRAFT").upper()
-        REMINDER_ALLOWED_STATES = {"LIVE"}
-        if sched_ev_state not in REMINDER_ALLOWED_STATES:
+        if sched_ev_state not in _REMINDER_ALLOWED_STATES:
             logger.info("reminder_handler: skipping scheduled reminder — event is %s", sched_ev_state)
             return {"ok": True, "skipped": True, "reason": f"event_status={sched_ev_state}"}
-
-        if str(event.get("source") or "").strip().lower() == "manual-reminder-continuation":
+        source = str(event.get("source") or "").strip().lower()
+        if source == "manual-reminder-continuation":
             return _process_manual_reminder_job(event, current_event)
-
-        if str(event.get("source") or "").strip().lower() == "reminder-continuation":
-            timing = str(event.get("timing") or "").strip().lower()
-            if timing not in {"day_before", "day_of"}:
-                return {"ok": True, "skipped": True, "reason": "invalid continuation timing"}
-            is_day_of = timing == "day_of"
-            expected_slug = str(event.get("eventSlug") or "").strip()
-            target_hour, target_minute = _scheduled_target_time(current_event, is_day_of)
-            valid = (
-                expected_slug == resolve_event_slug(current_event)
-                and str(event.get("expectedDate") or "") == normalize_event_date(str(current_event.get("date") or ""))
-                and str(event.get("expectedSendTime") or "") == f"{target_hour:02d}:{target_minute:02d}"
-                and str(event.get("expectedTimezone") or "") == _event_timezone_name(current_event)
-                and str(event.get("expectedReminderTiming") or "manual").strip().lower()
-                    == str(current_event.get("reminderTiming") or "manual").strip().lower()
-                and isinstance(event.get("continuationPhoneKeys"), list)
-            )
-            if not valid:
-                logger.info("reminder_handler: stale continuation for %s — skipping", expected_slug or "<missing>")
-                return {"ok": True, "skipped": True, "reason": "stale continuation"}
-            result = send_reminders(
-                current_event,
-                is_day_of=is_day_of,
-                phone_keys=event["continuationPhoneKeys"],
-                continuation_context=_reminder_continuation_context(current_event, is_day_of),
-            )
-            return {"ok": True, **result}
-
-        reminder_timing = current_event.get("reminderTiming", "manual")
-        if reminder_timing == "manual":
-            logger.info("reminder_handler: timing=manual — skipping scheduled trigger")
-            return {"ok": True, "skipped": True}
-
-        event_date_str = (current_event.get("date") or "").strip()
-        if not event_date_str:
-            logger.warning("reminder_handler: no event date set — skipping")
-            return {"ok": True, "skipped": True, "reason": "no event date"}
-
-        try:
-            event_date = datetime.strptime(normalize_event_date(event_date_str), "%Y-%m-%d").date()
-        except ValueError:
-            logger.warning("reminder_handler: unparseable date '%s' — skipping", event_date_str)
-            return {"ok": True, "skipped": True, "reason": "unparseable date"}
-
-        trigger_timing = str(event.get("timing") or "").strip().lower()
-
-        if reminder_timing == "both":
-            if trigger_timing in {"day_before", "day_of"}:
-                is_day_of = trigger_timing == "day_of"
-            else:
-                zone = _event_zoneinfo(current_event)
-                local_now = datetime.now(zone)
-                local_today = local_now.date()
-                before_hour, before_minute = _scheduled_target_time(current_event, False)
-                dayof_hour, dayof_minute = _scheduled_target_time(current_event, True)
-                if local_today == (event_date - timedelta(days=1)) and _within_scheduled_window(local_now, before_hour, before_minute):
-                    is_day_of = False
-                    logger.info("reminder_handler: inferred day_before trigger for timing=both")
-                elif local_today == event_date and _within_scheduled_window(local_now, dayof_hour, dayof_minute):
-                    is_day_of = True
-                    logger.info("reminder_handler: inferred day_of trigger for timing=both")
-                else:
-                    logger.info("reminder_handler: timing=both and trigger timing missing outside eligible windows — skipping")
-                    return {"ok": True, "skipped": True, "reason": "missing trigger timing"}
-        elif reminder_timing == "day_before":
-            if trigger_timing and trigger_timing != "day_before":
-                logger.info("reminder_handler: trigger=%s but event timing=day_before — skipping", trigger_timing)
-                return {"ok": True, "skipped": True, "reason": "wrong trigger timing"}
-            is_day_of = False
-        elif reminder_timing == "day_of":
-            if trigger_timing and trigger_timing != "day_of":
-                logger.info("reminder_handler: trigger=%s but event timing=day_of — skipping", trigger_timing)
-                return {"ok": True, "skipped": True, "reason": "wrong trigger timing"}
-            is_day_of = True
-        else:
-            logger.info("reminder_handler: unsupported timing=%s — skipping", reminder_timing)
-            return {"ok": True, "skipped": True, "reason": "unsupported timing"}
-
-        # One-time EventBridge Scheduler invocations already represent the exact
-        # saved local reminder time. Validate that the event has not changed
-        # since the schedule was created, then send without a narrow wall-clock
-        # window so Scheduler retries are still useful.
-        if str(event.get("source") or "").strip().lower() == "scheduler":
-            expected_slug = str(event.get("eventSlug") or "").strip()
-            active_slug = resolve_event_slug(current_event)
-            expected_date = str(event.get("expectedDate") or "").strip()
-            expected_time = str(event.get("expectedSendTime") or "").strip()
-            expected_tz = str(event.get("expectedTimezone") or "").strip()
-            target_hour, target_minute = _scheduled_target_time(current_event, is_day_of)
-            current_time = f"{target_hour:02d}:{target_minute:02d}"
-            if not is_day_of and venue_mode(current_event) == "48_hours":
-                current_time = (event_start(current_event).astimezone(timezone.utc) - timedelta(hours=48)).astimezone(ZoneInfo(_event_timezone_name(current_event))).strftime("%H:%M")
-            current_date = normalize_event_date(event_date_str)
-            current_tz = _event_timezone_name(current_event)
-            if (
-                not expected_slug
-                or expected_slug != active_slug
-                or (expected_date and expected_date != current_date)
-                or (expected_time and expected_time != current_time)
-                or (expected_tz and expected_tz != current_tz)
-                or (event.get("expectedVenueReleaseMode") and event["expectedVenueReleaseMode"] != venue_mode(current_event))
-                or (event.get("expectedStartTime") and event["expectedStartTime"] != current_event.get("startTime"))
-            ):
-                logger.info("reminder_handler: stale scheduler invocation for %s — skipping", expected_slug or "<missing>")
-                return {"ok": True, "skipped": True, "reason": "stale schedule"}
-            result = send_reminders(
-                current_event,
-                is_day_of=is_day_of,
-                token="",
-                phone_keys=event.get("continuationPhoneKeys"),
-                continuation_context=_reminder_continuation_context(current_event, is_day_of),
-            )
-            logger.info(
-                "reminder_handler: scheduled blast sent=%s failed=%s skippedAlreadySent=%s",
-                result["sent"], result["failed"], result["skippedAlreadySent"],
-            )
-            return {"ok": True, **result}
-
-        zone = _event_zoneinfo(current_event)
-        local_now = datetime.now(zone)
-        local_today = local_now.date()
-        target_hour, target_minute = _scheduled_target_time(current_event, is_day_of)
-        expected_fire_date = event_date if is_day_of else event_date - timedelta(days=1)
-
-        if not is_day_of and venue_mode(current_event) == "48_hours":
-            release = (event_start(current_event).astimezone(timezone.utc) - timedelta(hours=48)).astimezone(zone)
-            expected_fire_date = release.date()
-            target_hour, target_minute = release.hour, release.minute
-
-        if local_today != expected_fire_date:
-            logger.info(
-                "reminder_handler: local_today=%s expected_fire=%s tz=%s — skipping",
-                local_today.isoformat(), expected_fire_date.isoformat(), _event_timezone_name(current_event),
-            )
-            return {"ok": True, "skipped": True, "reason": "not the right day"}
-
-        if not _within_scheduled_window(local_now, target_hour, target_minute, window_minutes=5):
-            logger.info(
-                "reminder_handler: local_time=%s target_time=%02d:%02d tz=%s trigger=%s — skipping",
-                local_now.strftime("%H:%M"), target_hour, target_minute, _event_timezone_name(current_event), trigger_timing,
-            )
-            return {"ok": True, "skipped": True, "reason": "not the right minute"}
-
-        result = send_reminders(
-            current_event,
-            is_day_of=is_day_of,
-            token="",
-            continuation_context=_reminder_continuation_context(current_event, is_day_of),
-        )
-        logger.info(
-            "reminder_handler: scheduled blast sent=%s failed=%s skippedAlreadySent=%s",
-            result["sent"], result["failed"], result["skippedAlreadySent"],
-        )
-        return {"ok": True, **result}
-
+        if source == "reminder-continuation":
+            return _continue_reminder(event, current_event)
+        return _scheduled_reminder(event, current_event, source)
     except Exception:
         logger.exception("Unhandled error in reminder_handler")
         if str((event or {}).get("source") or "").strip().lower() in {

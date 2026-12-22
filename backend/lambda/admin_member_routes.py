@@ -817,74 +817,39 @@ def _batch_get_existing(members_t, phones: list) -> dict:
     return existing
 
 
-def import_members(event: dict, headers: dict, token: str) -> dict:
-    data = get_body(event)
-    members_to_import = data.get("members") or []
-    if not isinstance(members_to_import, list) or not members_to_import:
-        return resp(headers, 400, {"ok": False, "error": "members array required"})
+_IMPORT_LOCATION_FIELDS = ("zipCode", "city", "state", "latitude", "longitude", "locationSource")
 
-    if len(members_to_import) > 100 or any(not isinstance(row, dict) for row in members_to_import):
-        return resp(headers, 400, {"ok": False, "error": "Send at most 100 member objects per request; the admin CSV importer batches automatically."})
 
-    import_status = (data.get("status") or "APPROVED").upper()
-    if import_status not in ("APPROVED", "PENDING"):
-        import_status = "APPROVED"
-
-    imported = 0
-    skipped = 0
+def _normalize_import_rows(members_to_import, errors):
     excluded_no_location = 0
-    errors = []
-    request_source = normalize_import_source(data.get("source") or "csv") or "csv"
-    consent_confirmed = coerce_bool(data.get("consentConfirmed", False))
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    members_t = boto3.resource("dynamodb").Table(
-        os.getenv("MEMBERS_TABLE_NAME", "rsvp-members")
-    )
-
-    # Step 1: normalize and de-duplicate by the canonical E.164 phone. Two CSV
-    # rows that normalize to the same member must never enter one DynamoDB batch.
     valid_rows = []
     seen_phones = set()
     for idx, row in enumerate(members_to_import):
         raw_phone = (row.get("phone") or "").strip()
         if not raw_phone:
-            skipped += 1
             continue
         try:
             phone_e164 = normalize_phone(raw_phone)
         except Exception as e:
             errors.append(f"row {idx}: bad phone — {e}")
-            skipped += 1
             continue
         if phone_e164 in seen_phones:
             errors.append(f"row {idx}: duplicate phone {phone_e164}")
-            skipped += 1
             continue
         raw_zip = str(row.get("zipCode") or row.get("zip") or row.get("postalCode") or "").strip()
         zip_digits = re.sub(r"\D", "", raw_zip)
         zip_code = zip_digits[:5] if re.fullmatch(r"\d{5}(?:-?\d{4})?", raw_zip) else ""
         if raw_zip and not zip_code:
-            skipped += 1
             excluded_no_location += 1
             continue
         seen_phones.add(phone_e164)
         row_with_zip = dict(row)
         row_with_zip["zipCode"] = zip_code
         valid_rows.append((idx, phone_e164, row_with_zip))
+    return valid_rows, excluded_no_location
 
-    # Resolve each distinct ZIP once per import, with bounded concurrency and a
-    # ceiling that keeps an admin request inside its Lambda timeout.
-    unique_zips = sorted({row[2]["zipCode"] for row in valid_rows if row[2]["zipCode"]})
-    if len(unique_zips) > MAX_IMPORT_UNIQUE_ZIPS:
-        return resp(headers, 400, {
-            "ok": False,
-            "error": f"Import has {len(unique_zips)} unique ZIP codes; split it into files with no more than {MAX_IMPORT_UNIQUE_ZIPS} unique ZIPs.",
-            "imported": 0,
-            "skipped": skipped,
-            "excludedNoLocation": excluded_no_location,
-        })
 
+def _locate_import_rows(valid_rows, unique_zips):
     resolved_locations = {}
     if unique_zips:
         with ThreadPoolExecutor(max_workers=min(ZIP_LOOKUP_WORKERS, len(unique_zips))) as executor:
@@ -897,13 +862,7 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
                     continue
                 except Exception:
                     logger.exception("member import aborted: ZIP lookup unavailable")
-                    return resp(headers, 503, {
-                        "ok": False,
-                        "error": "location lookup unavailable; import was not written",
-                        "imported": 0,
-                        "skipped": skipped,
-                        "excludedNoLocation": excluded_no_location,
-                    })
+                    return None
 
     located_rows = []
     for idx, phone_e164, row in valid_rows:
@@ -913,33 +872,48 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
             located_rows.append((idx, phone_e164, row))
             continue
         if not location:
-            skipped += 1
-            excluded_no_location += 1
             continue
         row.update(location)
         row["latitude"] = Decimal(str(location["latitude"]))
         row["longitude"] = Decimal(str(location["longitude"]))
         located_rows.append((idx, phone_e164, row))
-    valid_rows = located_rows
+    return located_rows
 
-    # Step 2: existing-member detection is a safety gate, not best-effort. If
-    # it cannot complete, abort before writing anything.
-    all_phones = [phone for _, phone, _ in valid_rows]
-    try:
-        existing_map = _batch_get_existing(members_t, all_phones)
-    except Exception as e:
-        logger.error("member import aborted: existing-member lookup failed: %s", e)
-        return resp(headers, 503, {
-            "ok": False,
-            "error": "member lookup unavailable; import was not written",
-            "imported": 0,
-            "skipped": skipped,
-            "excludedNoLocation": excluded_no_location,
-            "status": import_status,
-            "errors": ["existing member lookup failed"],
-        })
 
-    # Step 3: new members may be written as complete items. Existing members
+def _import_fields(row, existing, request_source, consent_confirmed, now):
+    first_name = (row.get("firstName") or row.get("name") or "").strip() or "Unknown"
+    previous = existing or {}
+    opted_out = coerce_bool(previous.get("optOut"))
+    source = normalize_import_source(previous.get("source") or "")
+    row_source = normalize_import_source(row.get("source") or "")
+    if source in ("", "csv"):
+        source = row_source or request_source
+    fields = {
+        "name": first_name[:120],
+        "source": source[:40],
+        "lastSeenAt": now,
+        "submittedAt": now,
+    }
+    for field, limit in (("lastName", 120), ("email", 200), ("instagram", 80), ("tags", 200)):
+        value = (row.get(field) or "").strip()
+        if value:
+            fields[field] = value[:limit]
+
+    if existing is None or consent_confirmed:
+        raw_opt_in = row.get("smsOptIn")
+        if isinstance(raw_opt_in, str):
+            raw_opt_in = raw_opt_in.strip().lower() not in ("false", "0", "no", "n", "")
+        fields["smsOptIn"] = consent_confirmed and not opted_out and (raw_opt_in is None or bool(raw_opt_in))
+        if fields["smsOptIn"]:
+            if not previous.get("smsOptInAt"):
+                fields["smsOptInAt"] = now
+            fields["smsOptInConfirmedAt"] = now
+            fields["smsOptInConfirmationSource"] = "csv_import_attestation"
+    return fields, opted_out
+
+
+def _prepare_import_writes(valid_rows, existing_map, import_status, request_source, consent_confirmed, now, errors):
+    # New members may be written as complete items. Existing members
     # use field-level UpdateItem writes so a stale import snapshot cannot erase
     # concurrent STOP/opt-out state, counters, timestamps, or other server-owned
     # fields.
@@ -950,37 +924,8 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
             existing = existing_map.get(phone_e164)
             if existing and str(existing.get("status") or "").upper() == "DELETED":
                 errors.append(f"row {idx}: deleted member requires explicit re-enrollment")
-                skipped += 1
                 continue
-            first_name = (row.get("firstName") or row.get("name") or "").strip() or "Unknown"
-            previous = existing or {}
-            opted_out = coerce_bool(previous.get("optOut"))
-            source = normalize_import_source(previous.get("source") or "")
-            row_source = normalize_import_source(row.get("source") or "")
-            if source in ("", "csv"):
-                source = row_source or request_source
-            fields = {
-                "name": first_name[:120],
-                "source": source[:40],
-                "lastSeenAt": now,
-                "submittedAt": now,
-            }
-            for field, limit in (("lastName", 120), ("email", 200), ("instagram", 80), ("tags", 200)):
-                value = (row.get(field) or "").strip()
-                if value:
-                    fields[field] = value[:limit]
-
-            if existing is None or consent_confirmed:
-                raw_opt_in = row.get("smsOptIn")
-                if isinstance(raw_opt_in, str):
-                    raw_opt_in = raw_opt_in.strip().lower() not in ("false", "0", "no", "n", "")
-                fields["smsOptIn"] = consent_confirmed and not opted_out and (raw_opt_in is None or bool(raw_opt_in))
-                if fields["smsOptIn"]:
-                    if not previous.get("smsOptInAt"):
-                        fields["smsOptInAt"] = now
-                    fields["smsOptInConfirmedAt"] = now
-                    fields["smsOptInConfirmationSource"] = "csv_import_attestation"
-
+            fields, opted_out = _import_fields(row, existing, request_source, consent_confirmed, now)
             if existing is None:
                 item = {
                     **fields,
@@ -1004,9 +949,8 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
             if row.get("market") and not existing.get("market"):
                 fields["market"] = str(row["market"]).strip()
                 fields["marketSource"] = "manual"
-            location_fields = ("zipCode", "city", "state", "latitude", "longitude", "locationSource")
             if not existing.get("zipCode") or existing.get("zipCode") == row["zipCode"]:
-                for field in location_fields:
+                for field in _IMPORT_LOCATION_FIELDS:
                     if existing.get(field) in (None, ""):
                         fields[field] = (row.get("locationSource") or "zip") if field == "locationSource" else row[field]
             if import_status == "APPROVED" and not opted_out:
@@ -1015,8 +959,11 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
         except Exception as row_err:
             logger.error("import row %d failed: %s", idx, row_err)
             errors.append(f"row {idx}: {type(row_err).__name__}")
-            skipped += 1
+    return new_items, existing_updates
 
+
+def _write_import(members_t, new_items, existing_updates, errors):
+    imported = 0
     # Existing rows: narrow updates only. This preserves any fields changed
     # after the safety read, including optOut/optOutAt and lifetime counters.
     for idx, phone_e164, fields, existing in existing_updates:
@@ -1031,7 +978,7 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
                 values[vk] = value
                 assignments.append(f"{nk} = {vk}")
             conditions = ["attribute_exists(phone)"]
-            for n, field in enumerate(("status", "optOut", "smsOptIn", "zipCode", "city", "state", "latitude", "longitude", "locationSource")):
+            for n, field in enumerate(("status", "optOut", "smsOptIn", *_IMPORT_LOCATION_FIELDS)):
                 nk, vk = f"#guard{n}", f":guard{n}"
                 names[nk] = field
                 if field in existing:
@@ -1053,7 +1000,6 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
         except Exception as row_err:
             logger.error("import update row %d failed: %s", idx, row_err)
             errors.append(f"phone {phone_e164}: {type(row_err).__name__}")
-            skipped += 1
 
     # BatchWriteItem cannot enforce create-only semantics. Use conditional puts
     # so a concurrent signup/STOP cannot be replaced after the safety read.
@@ -1074,10 +1020,80 @@ def import_members(event: dict, headers: dict, token: str) -> dict:
                     future.result()
                     imported += 1
                 except Exception as exc:
-                    skipped += 1
                     code = (getattr(exc, "response", {}).get("Error") or {}).get("Code", type(exc).__name__)
                     errors.append(f"row {writes[future]}: {code}; row not imported")
+    return imported
 
+
+def import_members(event: dict, headers: dict, token: str) -> dict:
+    data = get_body(event)
+    members_to_import = data.get("members") or []
+    if not isinstance(members_to_import, list) or not members_to_import:
+        return resp(headers, 400, {"ok": False, "error": "members array required"})
+
+    if len(members_to_import) > 100 or any(not isinstance(row, dict) for row in members_to_import):
+        return resp(headers, 400, {"ok": False, "error": "Send at most 100 member objects per request; the admin CSV importer batches automatically."})
+
+    import_status = (data.get("status") or "APPROVED").upper()
+    if import_status not in ("APPROVED", "PENDING"):
+        import_status = "APPROVED"
+
+    errors = []
+    request_source = normalize_import_source(data.get("source") or "csv") or "csv"
+    consent_confirmed = coerce_bool(data.get("consentConfirmed", False))
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    members_t = boto3.resource("dynamodb").Table(
+        os.getenv("MEMBERS_TABLE_NAME", "rsvp-members")
+    )
+
+    valid_rows, excluded_no_location = _normalize_import_rows(members_to_import, errors)
+    skipped = len(members_to_import) - len(valid_rows)
+    # Resolve each distinct ZIP once per import, with bounded concurrency and a
+    # ceiling that keeps an admin request inside its Lambda timeout.
+    unique_zips = sorted({row[2]["zipCode"] for row in valid_rows if row[2]["zipCode"]})
+    if len(unique_zips) > MAX_IMPORT_UNIQUE_ZIPS:
+        return resp(headers, 400, {
+            "ok": False,
+            "error": f"Import has {len(unique_zips)} unique ZIP codes; split it into files with no more than {MAX_IMPORT_UNIQUE_ZIPS} unique ZIPs.",
+            "imported": 0,
+            "skipped": skipped,
+            "excludedNoLocation": excluded_no_location,
+        })
+
+    located_rows = _locate_import_rows(valid_rows, unique_zips)
+    if located_rows is None:
+        return resp(headers, 503, {
+            "ok": False,
+            "error": "location lookup unavailable; import was not written",
+            "imported": 0,
+            "skipped": skipped,
+            "excludedNoLocation": excluded_no_location,
+        })
+    excluded_no_location += len(valid_rows) - len(located_rows)
+    skipped = len(members_to_import) - len(located_rows)
+
+    # Abort before writing if existing membership cannot be verified.
+    all_phones = [phone for _, phone, _ in located_rows]
+    try:
+        existing_map = _batch_get_existing(members_t, all_phones)
+    except Exception as e:
+        logger.error("member import aborted: existing-member lookup failed: %s", e)
+        return resp(headers, 503, {
+            "ok": False,
+            "error": "member lookup unavailable; import was not written",
+            "imported": 0,
+            "skipped": skipped,
+            "excludedNoLocation": excluded_no_location,
+            "status": import_status,
+            "errors": ["existing member lookup failed"],
+        })
+
+    new_items, updates = _prepare_import_writes(
+        located_rows, existing_map, import_status, request_source, consent_confirmed, now, errors
+    )
+    imported = _write_import(members_t, new_items, updates, errors)
+    skipped = len(members_to_import) - imported
     log_action(token=token, action=ACTION_MEMBER_IMPORTED,
                metadata={"imported": imported, "skipped": skipped,
                          "status": import_status, "consentConfirmed": consent_confirmed,

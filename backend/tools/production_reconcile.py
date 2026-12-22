@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -298,42 +298,108 @@ def _check_jobs(jobs: list[dict[str, Any]], invites_by_job: Counter, sms_sent_by
     return findings
 
 
-def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | None = None) -> dict[str, Any]:
-    """Analyze an in-memory snapshot. Pure function: no AWS calls or mutations."""
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+def _check_attendance(inv, status, ref, checked_in, now):
+    findings = []
+    if status == "ATTENDED":
+        if not inv.get("attendedAt"):
+            findings.append(_finding("ERROR", "ATTENDED_MISSING_TIMESTAMP", ref,
+                                     "ATTENDED invite is missing attendedAt."))
+        if _checkin_expected(inv.get("attendedAt"), now) and not checked_in:
+            findings.append(_finding("ERROR", "ATTENDED_MISSING_CHECKIN", ref,
+                                     "Recent ATTENDED invite has no corresponding check-in row."))
+        if inv.get("noShowAt"):
+            findings.append(_finding("ERROR", "ATTENDED_HAS_NOSHOW_TIMESTAMP", ref,
+                                     "ATTENDED invite still has noShowAt."))
+    elif status == "NO_SHOW":
+        if not inv.get("noShowAt"):
+            findings.append(_finding("ERROR", "NOSHOW_MISSING_TIMESTAMP", ref,
+                                     "NO_SHOW invite is missing noShowAt."))
+        if inv.get("attendedAt") or checked_in:
+            findings.append(_finding("ERROR", "NOSHOW_ATTENDANCE_CONTRADICTION", ref,
+                                     "NO_SHOW invite also has attendance evidence."))
+    return findings
 
-    members = list(snapshot.get("members") or [])
-    events = list(snapshot.get("events") or [])
-    invites = list(snapshot.get("invites") or [])
-    jobs = list(snapshot.get("jobs") or [])
-    checkins = list(snapshot.get("checkins") or [])
-    approvals = list(snapshot.get("pending_approvals") or [])
 
-    findings: list[Finding] = []
-    member_by_phone = {str(x.get("phone") or ""): x for x in members if x.get("phone")}
-    event_by_id = {str(x.get("eventId") or ""): x for x in events if x.get("eventId")}
-    canonical_events = [x for x in events if str(x.get("eventId") or "") != "current"]
-    checkin_keys = {
+def _check_guest_attendance(inv, plus_name, ref, checked_in, now):
+    findings = []
+    plus_attended = bool(inv.get("plusOneAttendedAt"))
+    plus_noshow = bool(inv.get("plusOneNoShowAt"))
+    if plus_attended and plus_noshow:
+        findings.append(_finding("ERROR", "PLUS_ONE_ATTENDANCE_CONTRADICTION", ref,
+                                 "+1 is marked both attended and no-show."))
+    if (plus_attended or plus_noshow) and not plus_name:
+        findings.append(_finding("ERROR", "PLUS_ONE_STATUS_WITHOUT_NAME", ref,
+                                 "+1 attendance state exists without a +1 name."))
+    if plus_attended and _checkin_expected(inv.get("plusOneAttendedAt"), now) and not checked_in:
+        findings.append(_finding("ERROR", "PLUS_ONE_ATTENDED_MISSING_CHECKIN", ref,
+                                 "Recent +1 attendance has no +1 check-in row."))
+    if plus_noshow and checked_in:
+        findings.append(_finding("ERROR", "PLUS_ONE_NOSHOW_HAS_CHECKIN", ref,
+                                 "+1 is no-show but a +1 check-in row exists."))
+    return findings
+
+
+@dataclass
+class _EventTotals:
+    confirmed: int = 0
+    delivered: int = 0
+    unresolved_members: list[str] = field(default_factory=list)
+    unresolved_guests: list[str] = field(default_factory=list)
+
+    def record(self, inv, status, plus_name, ref):
+        if status in CONFIRMED_FAMILY:
+            self.confirmed += 1 + bool(plus_name)
+        if inv.get("deliveredAt"):
+            self.delivered += 1
+        if status == "CONFIRMED":
+            self.unresolved_members.append(ref)
+        if plus_name and not inv.get("plusOneAttendedAt") and not inv.get("plusOneNoShowAt"):
+            self.unresolved_guests.append(ref)
+
+
+def _check_event_totals(canonical_events, totals):
+    findings = []
+    for e in canonical_events:
+        event_id = str(e.get("eventId") or "")
+        event = totals[event_id]
+        if _truthy(e.get("attendanceFinalized")):
+            for ref in event.unresolved_members:
+                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_CONFIRMED", ref,
+                                         "Attendance-finalized event still has a CONFIRMED invite."))
+            for ref in event.unresolved_guests:
+                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_PLUS_ONE", ref,
+                                         "Attendance-finalized event still has an unsettled +1."))
+        if "confirmedHeadcount" in e:
+            actual = _int(e.get("confirmedHeadcount"), 0)
+            wanted = event.confirmed
+            if actual != wanted:
+                findings.append(_finding("ERROR", "EVENT_HEADCOUNT_DRIFT", _event_ref(event_id),
+                                         "Event confirmedHeadcount differs from confirmed members + reserved +1s.",
+                                         stored=actual, derived=wanted))
+        if "deliveredCount" in e:
+            actual = _int(e.get("deliveredCount"), 0)
+            wanted = event.delivered
+            if actual != wanted:
+                findings.append(_finding("WARN", "EVENT_DELIVERY_COUNTER_DRIFT", _event_ref(event_id),
+                                         "Event deliveredCount differs from invites with deliveredAt.",
+                                         stored=actual, derived=wanted))
+    return findings
+
+
+def _checkin_keys(checkins):
+    return {
         (str(x["eventId"]), str(x["phone"]))
         for x in checkins if x.get("eventId") and x.get("phone")
     }
+
+
+def _check_invites(invites, checkins, canonical_events, member_by_phone, jobs, now):
+    findings = []
+    checkin_keys = _checkin_keys(checkins)
     job_ids = {str(x["jobId"]) for x in jobs if x.get("jobId")}
-
-    findings.extend(_check_members(members, now))
-
-    findings.extend(_check_event_topology(canonical_events, event_by_id))
-
-    findings.extend(_check_approvals(approvals, member_by_phone, now))
-
-    # Invite/check-in/attendance consistency and finalized-event settlement.
     invite_by_key = {}
-    unresolved_confirmed: dict[str, list[str]] = defaultdict(list)
-    unresolved_guests: dict[str, list[str]] = defaultdict(list)
+    totals = defaultdict(_EventTotals)
     invite_counts_by_phone: dict[str, Counter] = defaultdict(Counter)
-    confirmed_heads_by_event: Counter = Counter()
-    delivered_by_event: Counter = Counter()
     invites_by_job: Counter = Counter()
     sms_sent_by_job: Counter = Counter()
 
@@ -353,54 +419,19 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
             invite_counts_by_phone[phone]["invitedCount"] += 1
         if status in CONFIRMED_FAMILY:
             invite_counts_by_phone[phone]["confirmedCount"] += 1
-            confirmed_heads_by_event[event_id] += 1 + bool(plus_name)
-        if inv.get("deliveredAt"):
-            delivered_by_event[event_id] += 1
+        if status == "ATTENDED":
+            invite_counts_by_phone[phone]["attendedCount"] += 1
+        elif status == "NO_SHOW":
+            invite_counts_by_phone[phone]["noShowCount"] += 1
+        totals[event_id].record(inv, status, plus_name, ref)
 
         member = member_by_phone.get(phone)
         if not member and status not in {"FAILED", "DELETED"}:
             findings.append(_finding("WARN", "INVITE_MEMBER_MISSING", ref,
                                      "Invite references a phone with no member record."))
-
-        if status == "ATTENDED":
-            invite_counts_by_phone[phone]["attendedCount"] += 1
-            if not inv.get("attendedAt"):
-                findings.append(_finding("ERROR", "ATTENDED_MISSING_TIMESTAMP", ref,
-                                         "ATTENDED invite is missing attendedAt."))
-            if _checkin_expected(inv.get("attendedAt"), now) and (event_id, phone) not in checkin_keys:
-                findings.append(_finding("ERROR", "ATTENDED_MISSING_CHECKIN", ref,
-                                         "Recent ATTENDED invite has no corresponding check-in row."))
-            if inv.get("noShowAt"):
-                findings.append(_finding("ERROR", "ATTENDED_HAS_NOSHOW_TIMESTAMP", ref,
-                                         "ATTENDED invite still has noShowAt."))
-        elif status == "NO_SHOW":
-            invite_counts_by_phone[phone]["noShowCount"] += 1
-            if not inv.get("noShowAt"):
-                findings.append(_finding("ERROR", "NOSHOW_MISSING_TIMESTAMP", ref,
-                                         "NO_SHOW invite is missing noShowAt."))
-            if inv.get("attendedAt") or (event_id, phone) in checkin_keys:
-                findings.append(_finding("ERROR", "NOSHOW_ATTENDANCE_CONTRADICTION", ref,
-                                         "NO_SHOW invite also has attendance evidence."))
-        elif status == "CONFIRMED":
-            unresolved_confirmed[event_id].append(ref)
-
-        plus_attended = bool(inv.get("plusOneAttendedAt"))
-        plus_noshow = bool(inv.get("plusOneNoShowAt"))
-        if plus_name and not plus_attended and not plus_noshow:
-            unresolved_guests[event_id].append(ref)
-        if plus_attended and plus_noshow:
-            findings.append(_finding("ERROR", "PLUS_ONE_ATTENDANCE_CONTRADICTION", ref,
-                                     "+1 is marked both attended and no-show."))
-        if (plus_attended or plus_noshow) and not plus_name:
-            findings.append(_finding("ERROR", "PLUS_ONE_STATUS_WITHOUT_NAME", ref,
-                                     "+1 attendance state exists without a +1 name."))
-        plus_checkin_key = (event_id, f"PLUSONE#{phone}")
-        if plus_attended and _checkin_expected(inv.get("plusOneAttendedAt"), now) and plus_checkin_key not in checkin_keys:
-            findings.append(_finding("ERROR", "PLUS_ONE_ATTENDED_MISSING_CHECKIN", ref,
-                                     "Recent +1 attendance has no +1 check-in row."))
-        if plus_noshow and plus_checkin_key in checkin_keys:
-            findings.append(_finding("ERROR", "PLUS_ONE_NOSHOW_HAS_CHECKIN", ref,
-                                     "+1 is no-show but a +1 check-in row exists."))
+        findings.extend(_check_attendance(inv, status, ref, (event_id, phone) in checkin_keys, now))
+        guest_checked_in = (event_id, f"PLUSONE#{phone}") in checkin_keys
+        findings.extend(_check_guest_attendance(inv, plus_name, ref, guest_checked_in, now))
 
         job_id = str(inv.get("jobId") or "").strip()
         if not job_id:
@@ -416,34 +447,32 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
                                          eventId=event_id, phone=phone_ref))
 
     findings.extend(_check_checkins(checkins, invite_by_key))
-
     findings.extend(_check_member_counters(invite_counts_by_phone, member_by_phone))
-
-    for e in canonical_events:
-        event_id = str(e.get("eventId") or "")
-        if _truthy(e.get("attendanceFinalized")):
-            for ref in unresolved_confirmed.get(event_id, ()):
-                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_CONFIRMED", ref,
-                                         "Attendance-finalized event still has a CONFIRMED invite."))
-            for ref in unresolved_guests.get(event_id, ()):
-                findings.append(_finding("ERROR", "FINALIZED_UNRESOLVED_PLUS_ONE", ref,
-                                         "Attendance-finalized event still has an unsettled +1."))
-        if "confirmedHeadcount" in e:
-            actual = _int(e.get("confirmedHeadcount"), 0)
-            wanted = int(confirmed_heads_by_event[event_id])
-            if actual != wanted:
-                findings.append(_finding("ERROR", "EVENT_HEADCOUNT_DRIFT", _event_ref(event_id),
-                                         "Event confirmedHeadcount differs from confirmed members + reserved +1s.",
-                                         stored=actual, derived=wanted))
-        if "deliveredCount" in e:
-            actual = _int(e.get("deliveredCount"), 0)
-            wanted = int(delivered_by_event[event_id])
-            if actual != wanted:
-                findings.append(_finding("WARN", "EVENT_DELIVERY_COUNTER_DRIFT", _event_ref(event_id),
-                                         "Event deliveredCount differs from invites with deliveredAt.",
-                                         stored=actual, derived=wanted))
-
+    findings.extend(_check_event_totals(canonical_events, totals))
     findings.extend(_check_jobs(jobs, invites_by_job, sms_sent_by_job, now))
+    return findings
+
+
+def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | None = None) -> dict[str, Any]:
+    """Analyze an in-memory snapshot. Pure function: no AWS calls or mutations."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    members = list(snapshot.get("members") or [])
+    events = list(snapshot.get("events") or [])
+    invites = list(snapshot.get("invites") or [])
+    jobs = list(snapshot.get("jobs") or [])
+    checkins = list(snapshot.get("checkins") or [])
+    approvals = list(snapshot.get("pending_approvals") or [])
+
+    member_by_phone = {str(x.get("phone") or ""): x for x in members if x.get("phone")}
+    event_by_id = {str(x.get("eventId") or ""): x for x in events if x.get("eventId")}
+    canonical_events = [x for x in events if str(x.get("eventId") or "") != "current"]
+    findings = _check_members(members, now)
+    findings.extend(_check_event_topology(canonical_events, event_by_id))
+    findings.extend(_check_approvals(approvals, member_by_phone, now))
+    findings.extend(_check_invites(invites, checkins, canonical_events, member_by_phone, jobs, now))
 
     severity_order = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(key=lambda f: (severity_order.get(f.severity, 9), f.code, f.entity))
