@@ -4,7 +4,7 @@
 
 I've spent more than 20 years DJing, and my experience promoting events shaped how I built RSVP Society. I wanted to know who I was inviting, who I could count on to show up and who was bringing a guest, without having to piece together the guest list from individual text messages.
 
-I wanted the Society to be more than a one-off party: a community that carries over from one event to the next. Knowing who actually came to the last event is just as important to me as knowing who responded to the invitation.
+I wanted RSVP Society to be more than a one-off party: a community that carries over from one event to the next. Knowing who actually came to the last event is just as important to me as knowing who responded to the invitation.
 
 RSVP Society gives the host one place to manage that process, from the first membership request to the last guest at the door. Members interact by text, while the host manages the community, invitations and attendance through a web dashboard.
 
@@ -12,7 +12,7 @@ RSVP Society gives the host one place to manage that process, from the first mem
 
 1. **Request membership.** Someone requests to join, and the host reviews their request.
 2. **Receive an invitation.** Selected members receive invitations in stages, starting with priority members.
-3. **RSVP by text.** Members confirm, decline, ask questions or arrange to bring a guest by texting Jade, the Society's AI concierge.
+3. **RSVP by text.** Members confirm, decline, ask questions or arrange to bring a guest by texting Jade, RSVP Society's AI concierge.
 4. **Get event details.** Jade can share the location by text once the host's release rules allow it.
 5. **Check in at the door.** The host records attendance for members and their guests.
 
