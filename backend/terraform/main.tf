@@ -1399,6 +1399,16 @@ resource "aws_lambda_permission" "allow_apigw_admin" {
   source_arn    = "${aws_api_gateway_rest_api.api.execution_arn}/*/*/admin*"
 }
 
+resource "aws_lambda_permission" "allow_apigw_public" {
+  for_each = toset(["health", "event", "event/current"])
+
+  statement_id  = "AllowApiGwInvokePublic-${replace(each.value, "/", "-")}"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.admin_handler.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.api.execution_arn}/${aws_api_gateway_stage.prod.stage_name}/GET/${each.value}"
+}
+
 resource "aws_lambda_permission" "allow_apigw_sms" {
   statement_id  = "AllowApiGwInvokeSms"
   action        = "lambda:InvokeFunction"
