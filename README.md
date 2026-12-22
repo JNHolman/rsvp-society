@@ -4,9 +4,9 @@
 
 I've spent more than 20 years DJing, and my experience promoting events shaped how I built RSVP Society. I wanted to know who I was inviting, who I could count on to show up and who was bringing a guest, without having to piece together the guest list from individual text messages.
 
-I wanted RSVP Society to be more than a one-off party: a community that carries over from one event to the next. Knowing who actually came to the last event is just as important to me as knowing who responded to the invitation.
+I wanted RSVP Society to be more than a one-off party: a community that carries over from one event to the next. Knowing who actually came to the last event is just as important to me as knowing who responded to the invitation. As of December 2026, RSVP Society has approximately **2,500 members**.
 
-RSVP Society gives the host one place to manage that process, from the first membership request to the last guest at the door. Members interact by text, while the host manages the community, invitations and attendance through a web dashboard.
+RSVP Society gives the host one place to manage that process, from the first membership request to the last guest at the door. Members interact by text with Jade, RSVP Society's AI concierge, while the host manages the community, invitations and attendance through a web dashboard.
 
 ## The guest experience
 
@@ -20,7 +20,7 @@ Members remain part of the community between events. The host can use attendance
 
 ## Meet Jade
 
-Jade is the personality behind RSVP Society's text messages. I designed her to sound like an event host: confident, direct and familiar with the event, rather than a customer-service chatbot.
+Jade is the voice of RSVP Society. I designed her to sound like an event host: confident, direct and familiar with the event, rather than a customer-service chatbot.
 
 Jade sends invitations and reminders and handles the questions and changes that come with them. For example:
 
@@ -57,17 +57,19 @@ The dashboard lets the host manage membership requests, member tiers, event sett
 
 I designed the platform around one active event at a time, with past event records available when planning the next one.
 
-## Engineering decisions
+## Engineering decisions and tradeoffs
 
 The difficult part is keeping the guest list accurate when several things happen at once. A member may confirm, cancel or change a +1 just as another invitation wave is being prepared.
 
-- **Consistent guest counts:** DynamoDB conditional writes, transactions and revision-aware reconciliation protect [capacity and RSVP changes](backend/lambda/invite_capacity.py) from conflicting or stale updates.
-- **Reliable invitations:** The [invitation handler](backend/lambda/invite_handler.py) excludes members already reserved as guests from later waves. The [sender](backend/lambda/invite_sender.py) revalidates eligibility at send time; job claims prevent competing manual and scheduled waves from processing the same job.
-- **Safe retries:** Receipt and claim records reduce duplicate processing when SMS webhooks or scheduled jobs retry. [Check-in and related attendance updates](backend/lambda/attendance_store.py) are transactional.
+- **Serverless over always-on servers:** Event activity comes in bursts, so I chose AWS Lambda rather than running servers continuously. The tradeoff is limited execution time. The [invitation sender](backend/lambda/invite_sender.py) handles at most four recipients per invocation and continues the rest under the same job, leaving time for messaging-provider retries.
+- **DynamoDB over a relational database:** On-demand capacity suits the event workload, but without relational constraints the application must enforce consistency across member, invitation and event records. Conditional writes, transactions and revision-aware reconciliation protect [capacity and RSVP changes](backend/lambda/invite_capacity.py) from conflicting or stale updates. [Check-in and attendance updates](backend/lambda/attendance_store.py) are transactional.
+- **Invitation reliability:** The [invitation handler](backend/lambda/invite_handler.py) excludes members already reserved as guests from later waves. The sender revalidates eligibility at send time; job claims prevent competing waves from processing the same job, while receipt records reduce duplicate processing on retries.
+- **AI conversation, application-controlled decisions:** Giving Jade more flexibility makes text interactions feel natural, but a model should not decide who gets in or change reservations. I kept the guest-list rules in code and use Claude for conversation, drafting and handoffs. That requires maintaining both paths, but keeps the application in charge of guest records.
+- **Attendance-based prioritization:** Real attendance is more useful than RSVP counts alone, but new members have little history and past attendance does not guarantee future turnout. [Invitation tiers](backend/lambda/invite_logic.py) account for short histories and let the host override priority.
 
 ## Architecture
 
-I chose serverless AWS services because event activity is concentrated around invitations, RSVP deadlines and event day rather than requiring servers to run continuously.
+The website and Jade share an AWS backend for membership, invitations, guest management and event operations.
 
 ```mermaid
 flowchart TD
@@ -126,7 +128,7 @@ Superseded photo versions and Lambda logs have 30-day retention settings. Routin
 
 ## Testing and delivery
 
-The [December 9 regression run](https://github.com/JNHolman/rsvp-society/actions/runs/48319327346) passed **349 Python tests and 23 JavaScript tests**, along with application packaging, Python dependency auditing and Terraform validation.
+The [December 22 regression run](https://github.com/JNHolman/rsvp-society/actions/runs/51086371131) passed **349 Python tests and 23 JavaScript tests**, along with application packaging, Python dependency auditing and Terraform validation.
 
 The integration tests use simulated AWS services to exercise guest changes, duplicate check-ins, invitation eligibility, capacity reservations, opt-outs and venue-release rules. The [deployment workflow](.github/workflows/deploy.yml) runs these checks automatically; production infrastructure changes require a manual workflow run from `main`.
 
