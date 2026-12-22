@@ -1,10 +1,10 @@
 # RSVP Society
 
-**A private event platform for managing membership, invitations and guest communication.**
+**An invite-only R&B event community with its own platform for membership, invitations and guest communication.**
 
 I've spent more than 20 years DJing, and my experience promoting events shaped how I built RSVP Society. I wanted to know who I was inviting, who I could count on to show up and who was bringing a guest, without having to piece together the guest list from individual text messages.
 
-I also wanted to build a community that carries over from one event to the next. Knowing who actually came to the last event is just as important to me as knowing who responded to the invitation.
+I wanted the Society to be more than a one-off party: a community that carries over from one event to the next. Knowing who actually came to the last event is just as important to me as knowing who responded to the invitation.
 
 RSVP Society gives the host one place to manage that process, from the first membership request to the last guest at the door. Members interact by text, while the host manages the community, invitations and attendance through a web dashboard.
 
@@ -29,16 +29,18 @@ Jade sends invitations and reminders and handles the questions and changes that 
 - If a member removes their guest, the reservation is released. One guest is allowed per invitation when the event permits it.
 - When a guest asks for the address, Jade uses the event's venue-release settings to determine what information she can share.
 
-Two examples from the [message handler](backend/lambda/sms_handler.py):
+Some questions have clear rules, so Jade doesn't need AI to answer them. Two examples from the [message handler](backend/lambda/sms_handler.py):
 
 | Example guest text | Jade's programmed reply | What the application does |
 | --- | --- | --- |
 | Can I bring two guests? | One guest per invite. | Enforces the guest limit. |
 | Can I book a table? | I'll have the person handling that get back to you. | Creates a request for the host. |
 
-I wanted Jade to feel like part of the event, so I use [Claude](backend/lambda/jade_service.py) when a conversation needs more than a fixed response. If an invited member asks whether a blazer fits the evening, for example, Claude can use the saved dress code, event style and invitation status to help answer. The application withholds the stored venue and address fields until the member is eligible to see them. [Jade's instructions](backend/lambda/jade_prompt.py) tell the model to stick to recorded facts rather than make up a dress code or guess a location. When Claude returns a handoff, the application creates a request for the host.
+For more conversational questions, Jade uses [Claude](backend/lambda/jade_service.py). If an invited member asks whether a blazer fits the evening, Jade can use the event's saved dress code, style and the member's invitation status to answer naturally. [Her instructions](backend/lambda/jade_prompt.py) tell her to work with the event details she's given and ask for help when an essential answer is missing. The app turns that handoff into a request for the host.
 
-The host can also ask Jade to [draft an invitation and two reminders](backend/lambda/admin_event_routes.py), then review and edit those messages in the dashboard before sending. Drafting does not send messages. Membership approvals, guest-list changes and event rules remain under the application's or the host's control.
+Before the location is available to a member, the app leaves the saved venue and address fields out of the information sent to Claude.
+
+The host can also ask Jade to [draft an invitation and two reminders](backend/lambda/admin_event_routes.py), then review and edit the messages in the dashboard. The host decides when to send them. Membership decisions stay with the host, and the application handles guest-list changes and event rules rather than leaving them to Claude.
 
 ## Running an event
 
@@ -61,7 +63,7 @@ The difficult part is keeping the guest list accurate when several things happen
 
 - **Consistent guest counts:** DynamoDB conditional writes, transactions and revision-aware reconciliation protect [capacity and RSVP changes](backend/lambda/invite_capacity.py) from conflicting or stale updates.
 - **Reliable invitations:** The [invitation handler](backend/lambda/invite_handler.py) excludes members already reserved as guests from later waves. The [sender](backend/lambda/invite_sender.py) revalidates eligibility at send time; job claims prevent competing manual and scheduled waves from processing the same job.
-- **Safe retries:** Receipt and claim records reduce duplicate processing when SMS webhooks, scheduled jobs or Lambda invocations retry. [Check-in and related attendance updates](backend/lambda/attendance_store.py) are transactional.
+- **Safe retries:** Receipt and claim records reduce duplicate processing when SMS webhooks or scheduled jobs retry. [Check-in and related attendance updates](backend/lambda/attendance_store.py) are transactional.
 
 ## Architecture
 
@@ -100,29 +102,29 @@ The website and Quo webhooks use the same API. Outbound texts are sent directly 
 | Component | Responsibility |
 | --- | --- |
 | HTML, CSS and JavaScript (Netlify package) | Public membership request page and host dashboard. |
-| CloudFront, AWS WAF and API Gateway | CloudFront forwards HTTPS requests to the regional API Gateway protected by AWS WAF; API caching is disabled. |
+| CloudFront, AWS WAF and API Gateway | [CloudFront](backend/terraform/cloudfront_api.tf) forwards HTTPS requests to the regional API Gateway protected by AWS WAF; API caching is disabled. |
 | Python / AWS Lambda | Membership, invitations, SMS conversations, events and check-in. |
 | DynamoDB | Member profiles, events, invitations, confirmations, guests and attendance history. On-demand capacity supports variable activity. |
 | EventBridge Scheduler | Scheduled invitation waves, reminders and follow-ups. |
 | Quo / Anthropic Claude | Quo delivers text messages; Claude provides conversational responses. |
-| S3 and a separate CloudFront distribution | Photo storage and cached delivery through an origin protected from direct public S3 access. |
+| S3 and a separate CloudFront distribution | [Photo storage and cached delivery](backend/terraform/storage.tf), with direct public S3 access blocked. |
 | Terraform and GitHub Actions | Infrastructure configuration, testing and packaging. |
 | CloudWatch and SNS | Operational dashboards, metrics and alerts. |
 
 ## Security and operations
 
-- Authenticated administrative routes and function-specific IAM roles limit access to backend operations.
-- Timestamped HMAC verification checks inbound SMS webhooks. Consent and opt-out checks govern outbound messages; opting out preserves the member's attendance history while excluding opted-out members from future invitations and reminders.
-- Secrets Manager stores credentials. Event policies control when Jade can disclose venue information.
-- DynamoDB point-in-time recovery and retention settings protect important records, including the audit trail.
+- Authenticated administrative routes, [function-specific IAM roles](backend/terraform/iam_per_function.tf) and Secrets Manager protect access to backend operations and credentials.
+- [AWS WAF](backend/terraform/main.tf) checks the CloudFront origin header and rate-limits sensitive API routes.
+- [Timestamped HMAC verification](backend/lambda/sms_webhook.py) checks inbound SMS webhooks. Opting out stops future invitations and reminders while preserving attendance history.
+- DynamoDB point-in-time recovery protects key records; the [audit log](backend/terraform/audit_log.tf) has a defined retention period.
 - [CloudWatch dashboards and alerts](backend/terraform/cloudwatch_dashboard.tf) cover API and Lambda errors, throttling, latency and scheduled workflow failures.
 - A [read-only reconciliation workflow](.github/workflows/reconcile-production.yml) checks production records for inconsistencies without changing them.
 
-Storage lifecycle policies and bounded log retention limit unnecessary persistence. Deterministic processing handles routine state changes and duplicate suppression without requiring a language model for every operation.
+Superseded photo versions and Lambda logs have 30-day retention settings. Routine guest-list changes and duplicate suppression don't require a language model.
 
 ## Testing and delivery
 
-The [CI run](https://github.com/JNHolman/rsvp-society/actions/runs/48319327346) passed 349 Python tests and 23 JavaScript tests, plus application packaging, dependency auditing and Terraform validation.
+The [December 9 regression run](https://github.com/JNHolman/rsvp-society/actions/runs/48319327346) passed **349 Python tests and 23 JavaScript tests**, along with application packaging, Python dependency auditing and Terraform validation.
 
-Tests cover conflicting guest changes, duplicate check-ins, invitation eligibility, capacity reservations, opt-outs and venue privacy. The CI integration tests use simulated AWS services. Production infrastructure deployment requires an explicit action in the [deployment workflow](.github/workflows/deploy.yml).
+The integration tests use simulated AWS services to exercise guest changes, duplicate check-ins, invitation eligibility, capacity reservations, opt-outs and venue-release rules. The [deployment workflow](.github/workflows/deploy.yml) runs these checks automatically; production infrastructure changes require a manual workflow run from `main`.
 
