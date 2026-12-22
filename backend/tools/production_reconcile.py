@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field as dataclass_field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -343,8 +343,8 @@ def _check_guest_attendance(inv, plus_name, ref, checked_in, now):
 class _EventTotals:
     confirmed: int = 0
     delivered: int = 0
-    unresolved_members: list[str] = field(default_factory=list)
-    unresolved_guests: list[str] = field(default_factory=list)
+    unresolved_members: list[str] = dataclass_field(default_factory=list)
+    unresolved_guests: list[str] = dataclass_field(default_factory=list)
 
     def record(self, inv, status, plus_name, ref):
         if status in CONFIRMED_FAMILY:
