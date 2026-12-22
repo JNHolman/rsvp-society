@@ -26,7 +26,7 @@ from store_common import read_current_event
 from sms_adapter import get_secret_string, send_sms
 from admin_shared import coerce_bool
 from invite_logic import (
-    calc_tier, _calc_invite_suggestion,
+    calc_tier, _calc_invite_suggestion, wave_capacity_inputs,
     _resolve_wave_capacity, _build_invite_list,
     _validate_initial_invite_text, _apply_audience_filters, _event_promotion_geography,
     _invite_message_metadata, _build_sms_message,
@@ -647,6 +647,84 @@ def _get_analytics(event_id: str) -> dict:
         raise
 
 
+def _save_wave_plan(event_id, wave_number, wave_size, female_pct, removed_phones, body, origin):
+    if wave_number < _get_next_wave_number(event_id):
+        return _resp(409, {"ok": False, "error": "This wave has already been sent"}, origin)
+    plan = {"waveSize": max(0, wave_size), "femalePercent": female_pct,
+            "audienceFilters": body.get("audienceFilters") or {},
+            "removedPhones": [str(phone) for phone in removed_phones][:2500],
+            "paused": coerce_bool(body.get("paused", False))}
+    _events_table().update_item(Key={"eventId": event_id},
+        UpdateExpression="SET wavePlans = if_not_exists(wavePlans, :empty)",
+        ConditionExpression="attribute_exists(eventId)", ExpressionAttributeValues={":empty": {}})
+    _events_table().update_item(Key={"eventId": event_id}, UpdateExpression="SET wavePlans.#wave = :plan",
+        ExpressionAttributeNames={"#wave": str(wave_number)}, ExpressionAttributeValues={":plan": plan})
+    return _resp(200, {"ok": True, "waveNumber": wave_number, "plan": plan}, origin)
+
+
+def _historical_wave(rows, wave_number, origin):
+    historical = []
+    for row in rows:
+        if int(row.get("waveNumber") or 0) != wave_number or row.get("status") in {"FAILED", "DELETED", "GUEST"}:
+            continue
+        historical.append({**row, "displayName": " ".join(str(row.get(k) or "") for k in ("name", "lastName")).strip(),
+            "currentEventInviteStatus": row.get("status"), "tier": row.get("tier", 2)})
+    return _resp(200, {"ok": True, "members": historical, "summary": {"waveNumber": wave_number,
+        "waveSize": len(historical), "totalInvites": len(historical), "historical": True}}, origin)
+
+
+def _preview_members(members, existing_invite_map):
+    preview_members = []
+    for m in members:
+        phone = m.get("phone", "")
+        invite_row = existing_invite_map.get(phone, {})
+        current_status = (invite_row.get("status") or "NOT_INVITED").upper()
+        preview_members.append({
+            "phone":        phone,
+            "name":         m.get("name", ""),
+            "lastName":     m.get("lastName", ""),
+            "displayName":  " ".join([x for x in [m.get("name", ""), m.get("lastName", "")] if x]).strip(),
+            "gender":       m.get("gender", "?"),
+            "tier":         m["_tier"],
+            "market":       m.get("market") or m.get("city") or m.get("state") or "",
+            "attendedCount": int(m.get("attendedCount", 0)),
+            "invitedCount":  int(m.get("invitedCount", 0)),
+            "noShowCount":   int(m.get("noShowCount", 0)),
+            "currentEventInviteStatus": current_status,
+            "smsSendStatus": invite_row.get("smsSendStatus") or ("LOCKED" if current_status != "NOT_INVITED" else "ELIGIBLE"),
+            "lastInviteStatus": current_status if current_status != "NOT_INVITED" else "",
+            "confirmedAt": invite_row.get("confirmedAt", ""),
+            "declinedAt": invite_row.get("declinedAt", ""),
+            "attendedAt": invite_row.get("attendedAt", ""),
+            "noShowAt": invite_row.get("noShowAt", ""),
+            "smsOptIn": coerce_bool(m.get("smsOptIn", True)),
+        })
+    return preview_members
+
+
+def _preview_counts(analytics, capacity, wave_number, effective_capacity, invited, remaining, eligible, include_existing):
+    by_wave = analytics.get("byWave") or {}
+    wave1_sent = int(by_wave.get(1, 0) or by_wave.get("1", 0) or 0)
+    plus_one_risk = int(analytics.get("plusOneRisk") or 0)
+    confirmed_count = int(analytics.get("confirmed") or 0)
+    safe_capacity_remaining = max(0, capacity - confirmed_count - plus_one_risk)
+    return {
+        "capacity": capacity,
+        "nextWaveNumber": wave_number,
+        "wave1Sent": wave1_sent,
+        "alreadyInvited": invited,
+        "notYetInvited": remaining,
+        "remainingEligible": remaining,
+        "confirmed": confirmed_count,
+        "attended": int(analytics.get("attended") or 0) + int(analytics.get("plusOneAttended") or 0),
+        "plusOneRisk": plus_one_risk,
+        "safeCapacityRemaining": safe_capacity_remaining,
+        "recommendedNextWaveSize": effective_capacity,
+        "eligibleInPreview": eligible,
+        "includeExisting": include_existing,
+    }
+
+
 def handle_preview(body: dict, origin: str) -> dict:
     event_id  = (body.get("eventId") or "").strip()
     capacity  = int(body.get("capacity") or 0)
@@ -682,124 +760,58 @@ def handle_preview(body: dict, origin: str) -> dict:
         return _resp(400, {"ok": False, "error": str(ve)}, origin)
 
     if body.get("action") == "save_plan":
-        if wave_number < _get_next_wave_number(event_id):
-            return _resp(409, {"ok": False, "error": "This wave has already been sent"}, origin)
-        plan = {"waveSize": max(0, wave_size), "femalePercent": female_pct,
-                "audienceFilters": body.get("audienceFilters") or {},
-                "removedPhones": [str(phone) for phone in removed_phones][:2500],
-                "paused": coerce_bool(body.get("paused", False))}
-        _events_table().update_item(Key={"eventId": event_id},
-            UpdateExpression="SET wavePlans = if_not_exists(wavePlans, :empty)",
-            ConditionExpression="attribute_exists(eventId)", ExpressionAttributeValues={":empty": {}})
-        _events_table().update_item(Key={"eventId": event_id}, UpdateExpression="SET wavePlans.#wave = :plan",
-            ExpressionAttributeNames={"#wave": str(wave_number)}, ExpressionAttributeValues={":plan": plan})
-        return _resp(200, {"ok": True, "waveNumber": wave_number, "plan": plan}, origin)
+        return _save_wave_plan(event_id, wave_number, wave_size, female_pct, removed_phones, body, origin)
 
     existing_invites = _get_existing_invited_phones(event_id)
     all_existing_invite_map = _get_existing_invite_map(event_id)
     existing_invite_map = all_existing_invite_map if include_existing else {}
 
     if wave_number < _get_next_wave_number(event_id):
-        historical = []
-        for row in all_existing_invite_map.values():
-            if int(row.get("waveNumber") or 0) != wave_number or row.get("status") in {"FAILED", "DELETED", "GUEST"}:
-                continue
-            historical.append({**row, "displayName": " ".join(str(row.get(k) or "") for k in ("name", "lastName")).strip(),
-                "currentEventInviteStatus": row.get("status"), "tier": row.get("tier", 2)})
-        return _resp(200, {"ok": True, "members": historical, "summary": {"waveNumber": wave_number,
-            "waveSize": len(historical), "totalInvites": len(historical), "historical": True}}, origin)
+        return _historical_wave(all_existing_invite_map.values(), wave_number, origin)
 
     analytics = _get_analytics(event_id)
     gap_info = None
     if wave_number >= 2:
-        confirmed = analytics.get("confirmedHeadcount", analytics.get("confirmed", 0) + analytics.get("plusOneRisk", 0))
-        actual_confirm_rate = analytics.get("confirmRate")
-        actual_show_rate = expected_show_rate(guard_event)
-        responses = analytics.get("confirmed", 0) + analytics.get("declined", 0)  # WAVE-B: sample size
-        effective_capacity = _resolve_wave_capacity(
-            capacity, wave_number, wave_size,
-            confirmed=confirmed,
-            already_invited=len(existing_invites),
-            actual_confirm_rate=actual_confirm_rate,
-            actual_show_rate=actual_show_rate,
-            responses=responses,
-        )
+        inputs = wave_capacity_inputs(analytics, len(existing_invites), expected_show_rate(guard_event))
+        effective_capacity = _resolve_wave_capacity(capacity, wave_number, wave_size, **inputs)
         gap_info = _calc_invite_suggestion(
-            capacity, confirmed, len(existing_invites),
-            actual_confirm_rate=actual_confirm_rate,
-            show_rate=actual_show_rate,
-            responses=responses,
+            capacity, inputs["confirmed"], inputs["already_invited"],
+            actual_confirm_rate=inputs["actual_confirm_rate"],
+            show_rate=inputs["actual_show_rate"],
+            responses=inputs["responses"],
         )
     else:
         effective_capacity = _resolve_wave_capacity(capacity, wave_number, wave_size)
 
     pool_members = _get_approved_members()
     filtered_pool_members = _apply_audience_filters(pool_members, body.get("audienceFilters") or {}, guard_event)
-    members = filtered_pool_members if include_existing else [m for m in filtered_pool_members if m.get("phone") not in existing_invites]
+    remaining = [m for m in filtered_pool_members if m.get("phone") not in existing_invites]
+    members = filtered_pool_members if include_existing else remaining
     result = _build_invite_list(members, effective_capacity, female_pct, removed_phones, wave_number)
-
-    preview_members = []
-    for m in result["members"]:
-        phone = m.get("phone", "")
-        invite_row = existing_invite_map.get(phone, {})
-        current_status = (invite_row.get("status") or "NOT_INVITED").upper()
-        preview_members.append({
-            "phone":        phone,
-            "name":         m.get("name", ""),
-            "lastName":     m.get("lastName", ""),
-            "displayName":  " ".join([x for x in [m.get("name", ""), m.get("lastName", "")] if x]).strip(),
-            "gender":       m.get("gender", "?"),
-            "tier":         m["_tier"],
-            "market":       m.get("market") or m.get("city") or m.get("state") or "",
-            "attendedCount": int(m.get("attendedCount", 0)),
-            "invitedCount":  int(m.get("invitedCount", 0)),
-            "noShowCount":   int(m.get("noShowCount", 0)),
-            "currentEventInviteStatus": current_status,
-            "smsSendStatus": invite_row.get("smsSendStatus") or ("LOCKED" if current_status != "NOT_INVITED" else "ELIGIBLE"),
-            "lastInviteStatus": current_status if current_status != "NOT_INVITED" else "",
-            "confirmedAt": invite_row.get("confirmedAt", ""),
-            "declinedAt": invite_row.get("declinedAt", ""),
-            "attendedAt": invite_row.get("attendedAt", ""),
-            "noShowAt": invite_row.get("noShowAt", ""),
-            "smsOptIn": coerce_bool(m.get("smsOptIn", True)),
-        })
-
-    result["summary"]["coldStartTier2Fallback"] = bool((result["summary"].get("breakdown") or {}).get("coldStartTier2Fallback"))
-    result["summary"]["waveNumber"]             = wave_number
-    result["summary"]["autoWave"]               = auto_wave
-    result["summary"]["waveSize"]               = effective_capacity
-    result["summary"]["alreadyInvitedExcluded"] = 0 if include_existing else len(existing_invites)
-    result["summary"]["alreadyInvitedVisible"]  = len(existing_invite_map) if include_existing else 0
-    pool_remaining = len([m for m in filtered_pool_members if m.get("phone") not in existing_invites])
-    by_wave = analytics.get("byWave") or {}
-    wave1_sent = int(by_wave.get(1, 0) or by_wave.get("1", 0) or 0)
-    plus_one_risk = int(analytics.get("plusOneRisk") or 0)
-    confirmed_count = int(analytics.get("confirmed") or 0)
-    safe_capacity_remaining = max(0, capacity - confirmed_count - plus_one_risk)
-    result["summary"]["poolRemaining"]          = pool_remaining
-    result["summary"]["includeExisting"]        = include_existing
-    result["summary"]["confirmedCount"]         = confirmed_count
-    result["summary"]["attendedCount"]          = int(analytics.get("attended") or 0) + int(analytics.get("plusOneAttended") or 0)
-    result["summary"]["plusOneRisk"]            = plus_one_risk
-    result["summary"]["safeCapacityRemaining"]  = safe_capacity_remaining
-    result["summary"]["commandCenter"] = {
-        "capacity": capacity,
-        "nextWaveNumber": wave_number,
-        "wave1Sent": wave1_sent,
-        "alreadyInvited": len(existing_invites),
-        "notYetInvited": pool_remaining,
-        "remainingEligible": pool_remaining,
-        "confirmed": confirmed_count,
-        "attended": int(analytics.get("attended") or 0) + int(analytics.get("plusOneAttended") or 0),
-        "plusOneRisk": plus_one_risk,
-        "safeCapacityRemaining": safe_capacity_remaining,
-        "recommendedNextWaveSize": effective_capacity,
-        "eligibleInPreview": len(preview_members),
+    preview_members = _preview_members(result["members"], existing_invite_map)
+    counts = _preview_counts(
+        analytics, capacity, wave_number, effective_capacity, len(existing_invites),
+        len(remaining), len(preview_members), include_existing,
+    )
+    summary = result["summary"]
+    summary.update({
+        "coldStartTier2Fallback": bool((summary.get("breakdown") or {}).get("coldStartTier2Fallback")),
+        "waveNumber": wave_number,
+        "autoWave": auto_wave,
+        "waveSize": effective_capacity,
+        "alreadyInvitedExcluded": 0 if include_existing else len(existing_invites),
+        "alreadyInvitedVisible": len(existing_invite_map),
+        "poolRemaining": counts["remainingEligible"],
         "includeExisting": include_existing,
-    }
+        "confirmedCount": counts["confirmed"],
+        "attendedCount": counts["attended"],
+        "plusOneRisk": counts["plusOneRisk"],
+        "safeCapacityRemaining": counts["safeCapacityRemaining"],
+        "commandCenter": counts,
+    })
     if gap_info:
-        result["summary"]["gapAnalysis"] = gap_info
-        result["summary"]["commandCenter"]["gapAnalysis"] = gap_info
+        summary["gapAnalysis"] = gap_info
+        summary["commandCenter"]["gapAnalysis"] = gap_info
 
     locked_phones = _preview_member_phones(preview_members)
     try:
@@ -808,21 +820,21 @@ def handle_preview(body: dict, origin: str) -> dict:
             wave_number=wave_number,
             wave_size=effective_capacity,
             locked_phones=locked_phones,
-            summary=result["summary"],
+            summary=summary,
         )
     except Exception:
         logger.exception("handle_preview: failed to write preview lock event=%s", event_id)
         return _resp(500, {"ok": False, "error": "failed_to_lock_preview"}, origin)
 
-    result["summary"]["previewSessionId"] = preview_session_id
-    result["summary"]["lockedPhoneCount"] = len(locked_phones)
-    result["summary"]["commandCenter"]["lockedPhoneCount"] = len(locked_phones)
+    summary["previewSessionId"] = preview_session_id
+    summary["lockedPhoneCount"] = len(locked_phones)
+    summary["commandCenter"]["lockedPhoneCount"] = len(locked_phones)
 
     return _resp(200, {
         "ok":      True,
         "eventId": event_id,
         "previewSessionId": preview_session_id,
-        "summary": result["summary"],
+        "summary": summary,
         "members": preview_members,
     }, origin)
 

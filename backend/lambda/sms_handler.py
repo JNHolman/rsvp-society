@@ -824,6 +824,313 @@ def _request_deps():
             "confirmation_message": _build_confirmation_message, "send_sms": send_sms}
 
 
+def _ack():
+    return {"statusCode": 200, "body": json.dumps({"ok": True})}
+
+
+def _confirm_rsvp(from_phone, member, sms_enabled):
+    try:
+        # Guard: block confirmations if event is not in a confirmable state
+        ev = _get_current_event()
+        ev_state = (ev.get("event_status") or "DRAFT").upper()
+        if ev_state not in CONFIRMABLE_EVENT_STATES:
+            if sms_enabled:
+                send_sms(from_phone, "Confirmations are closed for this event.")
+            return _ack()
+
+        invite = _get_reconfirmable_invite(from_phone)
+        if not invite:
+            return _ack()
+        event_id = invite["eventId"]
+
+        capacity = int(ev.get("capacity") or 0)
+        if capacity > 0:
+            # Preserve the existing RSVP Society show-rate rule while
+            # enforcing its headcount target atomically.
+            target_confirmed = target_confirmed_headcount(capacity, ev)
+            confirmation_result = _confirm_invite_with_capacity(
+                event_id, from_phone, target_confirmed
+            )
+            if confirmation_result == "FULL":
+                _queue_host_request(from_phone, member, "WAITLIST", "RSVP at capacity")
+                _invites_table().update_item(Key={"eventId": event_id, "phone": from_phone},
+                    UpdateExpression="SET waitlisted = :yes", ExpressionAttributeValues={":yes": True})
+                logger.info(
+                    "sms_handler: capacity reached target=%d event=%s phone=...%s",
+                    target_confirmed, event_id, from_phone[-4:],
+                )
+                if sms_enabled:
+                    try:
+                        send_sms(
+                            from_phone,
+                            "I have you on the waitlist. Let me see what I can do.",
+                        )
+                    except Exception:
+                        logger.exception("sms_handler: at-capacity SMS failed phone=...%s", from_phone[-4:])
+                return _ack()
+            confirmed_now = confirmation_result == "CONFIRMED"
+        else:
+            confirmed_now = _update_invite_status(event_id, from_phone, "CONFIRMED")
+
+        if confirmed_now and sms_enabled:
+            try:
+                confirmation_msg = _build_confirmation_message(from_phone)
+                # If plus ones are allowed, ask for the guest name as a
+                # separate sentence so Jade/details copy does not get mangled.
+                if ev.get("allowPlusOnes"):
+                    _set_awaiting_plus_one(event_id, from_phone)
+                    from followups import schedule
+                    try:
+                        schedule(ev, 'guest', from_phone, after_hours=72)
+                    except Exception:
+                        logger.exception('Guest follow-up scheduling failed; RSVP remains confirmed')
+                    confirmation_msg = "You’re in. Bringing someone? Send their first and last name, or let me know if it’s just you."
+                send_sms(from_phone, confirmation_msg)
+            except Exception:
+                logger.exception("sms_handler: confirmation SMS failed phone=...%s", from_phone[-4:])
+    except Exception:
+        logger.exception("sms_handler: CONFIRMED branch failed phone=...%s", from_phone[-4:])
+        return {"statusCode": 503, "body": json.dumps({"ok": False})}
+    return _ack()
+
+
+def _decline_rsvp(from_phone, member, sms_enabled, body, event):
+    try:
+        invite = _get_pending_invite(from_phone)
+        if invite:
+            _update_invite_status(invite["eventId"], from_phone, "DECLINED")
+            if sms_enabled:
+                try:
+                    send_sms(from_phone, "No worries. You'll hear from me for the next.")
+                except Exception:
+                    logger.exception("sms_handler: declined SMS failed phone=...%s", from_phone[-4:])
+        else:
+            current_event = _get_current_event()
+            event_id = (current_event.get("eventSlug") or current_event.get("activeEventSlug") or "").strip()
+            finalized = coerce_bool(current_event.get("attendanceFinalized", False))
+            if event_id and (current_event.get("event_status") or "DRAFT").upper() in CONFIRMABLE_EVENT_STATES and not finalized:
+                current_invite = _invites_table().get_item(
+                    Key={"eventId": event_id, "phone": from_phone}, ConsistentRead=True,
+                ).get("Item") or {}
+                if current_invite.get("status") == "CONFIRMED" and cutoff_reached(current_event, 24):
+                    _queue_host_request(from_phone, member, "CANCEL", "Cancel RSVP")
+                    if sms_enabled:
+                        send_sms(from_phone, "Let me see what I can do.")
+                    return _ack()
+                if (current_invite.get("status") or "").upper() == "CONFIRMED" and _cancel_confirmed_invite(event_id, from_phone):
+                    if sms_enabled:
+                        try:
+                            send_sms(from_phone, "Got it — your RSVP is canceled and your spot is open.")
+                        except Exception:
+                            logger.exception("sms_handler: cancellation SMS failed phone=...%s", from_phone[-4:])
+    except Exception:
+        logger.exception("sms_handler: DECLINED branch failed phone=...%s", from_phone[-4:])
+        message_id = _extract_inbound_message_id(body, event)
+        notice_id = message_id or from_phone
+        retention = 30 * 86400 if message_id else 86400
+        if sms_enabled and _claim_optional_reply(notice_id, "CANCEL_FAILURE_REPLY", retention):
+            try:
+                send_sms(from_phone, "I couldn't confirm your RSVP update. Please contact the host if you don't receive a cancellation confirmation.")
+            except Exception:
+                logger.exception("sms_handler: cancellation failure reply failed phone=...%s", from_phone[-4:])
+        return {"statusCode": 503, "body": json.dumps({"ok": False})}
+    return _ack()
+
+
+def _ticket_reply(from_phone, sms_enabled):
+    try:
+        ev = _get_current_event()
+        ticket_url = (ev.get("ticketUrl") or "").strip()
+
+        ev_slug = (ev.get("eventSlug") or ev.get("eventId") or "").strip()
+        invite_record = None
+        if ev_slug and from_phone:
+            try:
+                invite_record = _invites_table().get_item(
+                    Key={"eventId": ev_slug, "phone": from_phone}
+                ).get("Item")
+            except Exception:
+                pass
+        invite_status = ((invite_record or {}).get("status") or "").upper()
+
+        if ticket_url and invite_status in LOGISTICS_ELIGIBLE_STATUSES:
+            reply = f"Grab your ticket: {ticket_url}"
+        elif invite_status == "INVITED":
+            reply = "Once you're confirmed, I'll send what you need."
+        else:
+            reply = "Not up yet."
+        if sms_enabled:
+            send_sms(from_phone, reply)
+    except Exception:
+        logger.exception("sms_handler: cost reply failed phone=...%s", from_phone[-4:])
+    return _ack()
+
+
+def _operational_reply(from_phone, normalized):
+    tokens = _normalized_tokens(normalized)
+    needs_notes = _contains_topic(tokens, "FOOD", "DRINK", "DRINKS", "BAR", "HOOKAH")
+    parking = _contains_topic(tokens, "PARK", "PARKING")
+    sections = _contains_topic(tokens, "SECTION", "SECTIONS", "TABLE", "TABLES", "VIP", "BOOTH", "CABANA", "CABANAS")
+    invite_status = _get_current_invite_status(from_phone)
+    if (needs_notes or parking or sections) and invite_status not in LOGISTICS_ELIGIBLE_STATUSES:
+        return "Once you're confirmed, I'll send what you need."
+
+    ev = _get_current_event()
+    detail_parts = []
+    if _contains_topic(tokens, "TIME", "WHEN", "START", "DOORS"):
+        start = _display_time(str(ev.get("startTime") or ""))
+        end = _display_time(str(ev.get("endTime") or ""))
+        if start and end:
+            try:
+                started = datetime.now(timezone.utc) >= event_start(ev)
+            except (ValueError, TypeError, KeyError):
+                started = False
+            detail_parts.append(f"It ends at {end}." if started else f"{start}–{end}.")
+        elif start:
+            detail_parts.append(f"Doors at {start}.")
+    for requested, field, legacy in (
+        (parking, "parkingInfo", "parking_info"),
+        (sections, "sectionInfo", "section_info"),
+    ):
+        if requested:
+            value = (ev.get(field) or ev.get(legacy) or "").strip()
+            if not value:
+                return None
+            detail_parts.append(value if value.endswith(".") else f"{value}.")
+    if detail_parts and not needs_notes:
+        return " ".join(detail_parts).strip()
+    return None
+
+
+def _running_late_reply(from_phone, member, text):
+    try:
+        ev = _get_current_event()
+        started = datetime.now(timezone.utc) >= event_start(ev)
+        if started and not ev.get("endTime"):
+            _queue_host_request(from_phone, member, "HANDOFF", text[:500])
+            send_sms(from_phone, "Let me check on that.")
+        elif started:
+            send_sms(from_phone, "It ends at " + _display_time(str(ev["endTime"])) + ".")
+        else:
+            send_sms(from_phone, "See you there.")
+    except Exception:
+        logger.exception("sms_handler: running late SMS failed phone=...%s", from_phone[-4:])
+
+
+def _answer_event_question(from_phone, member, text, normalized, sms_enabled):
+    if normalized in IGNORE_KEYWORDS:
+        return _ack()
+
+    if any(phrase in normalized for phrase in ("HALLUCINAT", "YOU'RE WRONG", "YOURE WRONG", "THAT'S WRONG", "THATS WRONG", "NOT TRUE", "MAKING IT UP")):
+        if sms_enabled:
+            try:
+                send_sms(from_phone, _correction_reply())
+            except Exception:
+                logger.exception("sms_handler: correction SMS failed phone=...%s", from_phone[-4:])
+        return _ack()
+
+    if any(phrase in normalized for phrase in RUNNING_LATE_KEYWORDS):
+        if sms_enabled:
+            _running_late_reply(from_phone, member, text)
+        return _ack()
+
+    if any(re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", normalized) for phrase in COST_KEYWORDS):
+        return _ticket_reply(from_phone, sms_enabled)
+
+    if any(phrase in normalized for phrase in EXTRA_GUEST_KEYWORDS):
+        if sms_enabled:
+            try:
+                send_sms(from_phone, "One guest per invite.")
+            except Exception:
+                logger.exception("sms_handler: extra guest SMS failed phone=...%s", from_phone[-4:])
+        return _ack()
+
+    arrangements = bool(_normalized_tokens(text) & {"TABLE", "SECTION", "VIP", "SECTIONS", "TABLES", "BOOTH", "CABANA", "CABANAS", "BOTTLE", "BOTTLES", "BIRTHDAY"}) or "GROUP PRIC" in normalized
+    if arrangements and (not _get_current_event().get("sectionInfo") or re.search(r"\b(book|reserve|want|need|birthday|group)\b", text, re.I)):
+        _queue_host_request(from_phone, member, "HANDOFF", text[:500])
+        if sms_enabled:
+            send_sms(from_phone, "I'll have the person handling that get back to you.")
+        return _ack()
+    try:
+        reply = _operational_reply(from_phone, normalized)
+        if reply is not None:
+            if sms_enabled:
+                send_sms(from_phone, reply)
+            return _ack()
+    except Exception:
+        logger.exception("sms_handler: operational detail guard failed phone=...%s", from_phone[-4:])
+
+    mode = "ambiguous" if normalized in AMBIGUOUS_KEYWORDS else "general"
+    try:
+        reply = _claude(text, mode=mode, member=member)
+        delivery = "SMS send"
+    except Exception:
+        logger.exception("sms_handler: %s Jade call failed phone=...%s", mode.upper(), from_phone[-4:])
+        reply = "Tell me yes if you want me to hold it." if mode == "ambiguous" else "Soon as I know."
+        delivery = "fallback SMS"
+
+    if sms_enabled and reply:
+        try:
+            send_sms(from_phone, reply)
+        except Exception:
+            logger.exception("sms_handler: %s %s failed phone=...%s", mode, delivery, from_phone[-4:])
+
+    return _ack()
+
+
+def _route_member_message(from_phone, member, text, normalized, sms_enabled, body, event):
+    if re.search(r"\b(kill myself|commit suicide|end my life)\b", text, re.I):
+        if sms_enabled:
+            send_sms(from_phone, "I'm sorry you're feeling this way. If you might act on this now, call 911 or go to the nearest emergency department. You can call or text 988 in the US. Please reach out to someone you trust who can stay with you.")
+        return _ack()
+    if re.search(r"(how old are you|are you single|date you|love you|lawn work|mow my|terrible day)", text, re.I):
+        return _ack()
+
+    # Corrections / hallucination accusations must never be saved as +1 names
+    if _is_correction_text(text, normalized):
+        if sms_enabled:
+            try:
+                send_sms(from_phone, _correction_reply())
+            except Exception:
+                logger.exception("sms_handler: correction fallback SMS failed phone=...%s", from_phone[-4:])
+        return _ack()
+
+    # Awaiting plus one name
+    # Must run before keyword routing so a name reply like "Mike Smith"
+    # doesn't fall through to the Jade general handler.
+    confirmed_invite = _get_confirmed_invite(from_phone)
+    from sms_guest_flow import handle_guest
+    guest_reply = handle_guest(from_phone, text, normalized, confirmed_invite, _get_current_event() if confirmed_invite else {}, deps={
+        **_request_deps(),
+        "request": lambda kind, detail: _queue_host_request(from_phone, member, kind, detail),
+        "set_awaiting": _set_awaiting_plus_one, "invites_table": _invites_table,
+    })
+    if guest_reply is not None:
+        if sms_enabled and guest_reply:
+            send_sms(from_phone, guest_reply.strip())
+        return _ack()
+
+    # STATUS QUESTION (not a fresh confirm)
+    # "I'm confirmed", "am I in", "did I confirm" are questions about state, not a
+    # new RSVP. If already confirmed, answer; never re-trigger the confirmation flow.
+    if _is_status_question(normalized):
+        _cur_status = _get_current_invite_status(from_phone)
+        if _cur_status in JADE_IN_WAVE_STATUSES:
+            if sms_enabled:
+                if _cur_status in LOGISTICS_ELIGIBLE_STATUSES:
+                    send_sms(from_phone, "You're in. You're good.")
+                else:
+                    send_sms(from_phone, "Not yet — reply yes and I'll lock you in.")
+            return _ack()
+
+    intent = _detect_rsvp_intent(text, normalized)
+    if intent == "confirm":
+        return _confirm_rsvp(from_phone, member, sms_enabled)
+    if intent == "decline":
+        return _decline_rsvp(from_phone, member, sms_enabled, body, event)
+    return _answer_event_question(from_phone, member, text, normalized, sms_enabled)
+
+
 def _handle_message(event, context, *, verified=False):
     request_id = (context.aws_request_id if context and hasattr(context, "aws_request_id") else "local")
     logger.info("handler_start request_id=%s", request_id)
@@ -840,7 +1147,7 @@ def _handle_message(event, context, *, verified=False):
         # Always verify webhook signature. Missing secret rejects by default; only local dev can bypass with ALLOW_UNSIGNED_WEBHOOK_DEV=true.
         if not verified and not _verify_webhook_signature(event):
             logger.error("sms_handler: rejected request with invalid webhook signature")
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
+            return _ack()
 
         # Delivery confirmation webhook
         if event_type == "message.delivered":
@@ -848,27 +1155,23 @@ def _handle_message(event, context, *, verified=False):
 
         # Ignore other non-message webhooks (call events, transcripts, etc.)
         if event_type and event_type != "message.received":
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
+            return _ack()
 
         if not from_phone or not text:
             logger.info("sms_handler: no inbound message payload to process — from_phone=...%s text_len=%d", from_phone[-4:], len(text))
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
+            return _ack()
 
         sms_enabled = (os.getenv("SMS_ENABLED", "false") or "").lower() == "true"
 
-        # Opt-out (STOP/UNSUBSCRIBE)
-        # Accept punctuation/case/spacing variants of one keyword while
-        # also accept explicit full-message requests such as "please stop texting me".
         if _is_opt_out_message(text):
-            if from_phone:
-                try:
-                    _set_opt_out(from_phone)
-                    if sms_enabled:
-                        send_sms(from_phone, "You're opted out of texts. rsvpsociety.com to reapply.")
-                except Exception:
-                    logger.exception("sms_handler: opt-out write failed phone=...%s", from_phone[-4:])
-                    return {"statusCode": 503, "body": json.dumps({"ok": False})}
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
+            try:
+                _set_opt_out(from_phone)
+                if sms_enabled:
+                    send_sms(from_phone, "You're opted out of texts. rsvpsociety.com to reapply.")
+            except Exception:
+                logger.exception("sms_handler: opt-out write failed phone=...%s", from_phone[-4:])
+                return {"statusCode": 503, "body": json.dumps({"ok": False})}
+            return _ack()
 
         # Host approval commands
         host_phones = get_host_phones()
@@ -878,348 +1181,22 @@ def _handle_message(event, context, *, verified=False):
             if host_result is not None:
                 return host_result
 
-        # Gate: approved members with SMS opt-in only
         member = get_member(from_phone)
-        if not member:
-            # Unknown number — website link, at most once per day.
+        if member and coerce_bool(member.get("optOut", False)):
+            return _ack()
+        if not member or member.get("status") != "APPROVED":
             if sms_enabled and _claim_access_reply(from_phone):
                 try:
                     send_sms(from_phone, "rsvpsociety.com")
                 except Exception:
-                    logger.exception("sms_handler: non-member reply failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-        if member.get("status") != "APPROVED":
-            # Known but not approved — suppress opted-out contacts.
-            if sms_enabled and not coerce_bool(member.get("optOut", False)) and _claim_access_reply(from_phone):
-                try:
-                    send_sms(from_phone, "rsvpsociety.com")
-                except Exception:
-                    logger.exception("sms_handler: unapproved member reply failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-        if coerce_bool(member.get("optOut", False)):
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
+                    logger.exception("sms_handler: access reply failed phone=...%s", from_phone[-4:])
+            return _ack()
         # Legacy approved/imported members may predate smsOptIn. Only an
         # explicit false value blocks SMS; STOP remains authoritative via optOut.
         if member.get("smsOptIn") is not None and not coerce_bool(member.get("smsOptIn")):
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        if re.search(r"\b(kill myself|commit suicide|end my life)\b", text, re.I):
-            if sms_enabled:
-                send_sms(from_phone, "I'm sorry you're feeling this way. If you might act on this now, call 911 or go to the nearest emergency department. You can call or text 988 in the US. Please reach out to someone you trust who can stay with you.")
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-        if re.search(r"(how old are you|are you single|date you|love you|lawn work|mow my|terrible day)", text, re.I):
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # Corrections / hallucination accusations must never be saved as +1 names
-        if _is_correction_text(text, normalized):
-            if sms_enabled:
-                try:
-                    send_sms(from_phone, _correction_reply())
-                except Exception:
-                    logger.exception("sms_handler: correction fallback SMS failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # Awaiting plus one name
-        # Must run before keyword routing so a name reply like "Mike Smith"
-        # doesn't fall through to the Jade general handler.
-        confirmed_invite = _get_confirmed_invite(from_phone)
-        from sms_guest_flow import handle_guest
-        guest_reply = handle_guest(from_phone, text, normalized, confirmed_invite, _get_current_event() if confirmed_invite else {}, deps={
-            **_request_deps(),
-            "request": lambda kind, detail: _queue_host_request(from_phone, member, kind, detail),
-            "set_awaiting": _set_awaiting_plus_one, "invites_table": _invites_table,
-        })
-        if guest_reply is not None:
-            if sms_enabled and guest_reply:
-                send_sms(from_phone, guest_reply.strip())
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # STATUS QUESTION (not a fresh confirm)
-        # "I'm confirmed", "am I in", "did I confirm" are questions about state, not a
-        # new RSVP. If already confirmed, answer; never re-trigger the confirmation flow.
-        if _is_status_question(normalized):
-            _cur_status = _get_current_invite_status(from_phone)
-            if _cur_status in JADE_IN_WAVE_STATUSES:
-                if sms_enabled:
-                    if _cur_status in LOGISTICS_ELIGIBLE_STATUSES:
-                        send_sms(from_phone, "You're in. You're good.")
-                    else:
-                        send_sms(from_phone, "Not yet — reply yes and I'll lock you in.")
-                return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # CONFIRMED
-        _rsvp_intent = _detect_rsvp_intent(text, normalized)
-        if _rsvp_intent == "confirm":
-            try:
-                # Guard: block confirmations if event is not in a confirmable state
-                ev_current = _get_current_event()
-                ev_state = (ev_current.get("event_status") or "DRAFT").upper()
-                if ev_state not in CONFIRMABLE_EVENT_STATES:
-                    if sms_enabled:
-                        send_sms(from_phone, "Confirmations are closed for this event.")
-                    return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-                invite = _get_reconfirmable_invite(from_phone)
-                if invite:
-                    event_id = invite["eventId"]
-
-                    ev = ev_current  # reuse already-fetched event
-                    capacity = int(ev.get("capacity") or 0)
-                    confirmed_now = False
-                    if capacity > 0:
-                        # Preserve the existing RSVP Society show-rate rule while
-                        # enforcing its headcount target atomically.
-                        target_confirmed = target_confirmed_headcount(capacity, ev)
-                        confirmation_result = _confirm_invite_with_capacity(
-                            event_id, from_phone, target_confirmed
-                        )
-                        if confirmation_result == "FULL":
-                            _queue_host_request(from_phone, member, "WAITLIST", "RSVP at capacity")
-                            _invites_table().update_item(Key={"eventId": event_id, "phone": from_phone},
-                                UpdateExpression="SET waitlisted = :yes", ExpressionAttributeValues={":yes": True})
-                            logger.info(
-                                "sms_handler: capacity reached target=%d event=%s phone=...%s",
-                                target_confirmed, event_id, from_phone[-4:],
-                            )
-                            if sms_enabled:
-                                try:
-                                    send_sms(
-                                        from_phone,
-                                        "I have you on the waitlist. Let me see what I can do.",
-                                    )
-                                except Exception:
-                                    logger.exception("sms_handler: at-capacity SMS failed phone=...%s", from_phone[-4:])
-                            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-                        confirmed_now = confirmation_result == "CONFIRMED"
-                    else:
-                        confirmed_now = _update_invite_status(event_id, from_phone, "CONFIRMED")
-
-                    if confirmed_now and sms_enabled:
-                        try:
-                            confirmation_msg = _build_confirmation_message(from_phone)
-                            # If plus ones are allowed, ask for the guest name as a
-                            # separate sentence so Jade/details copy does not get mangled.
-                            if ev.get("allowPlusOnes"):
-                                _set_awaiting_plus_one(event_id, from_phone)
-                                from followups import schedule
-                                try:
-                                    schedule(ev, 'guest', from_phone, after_hours=72)
-                                except Exception:
-                                    logger.exception('Guest follow-up scheduling failed; RSVP remains confirmed')
-                                confirmation_msg = "You’re in. Bringing someone? Send their first and last name, or let me know if it’s just you."
-                            send_sms(from_phone, confirmation_msg)
-                        except Exception:
-                            logger.exception("sms_handler: confirmation SMS failed phone=...%s", from_phone[-4:])
-            except Exception:
-                logger.exception("sms_handler: CONFIRMED branch failed phone=...%s", from_phone[-4:])
-                return {"statusCode": 503, "body": json.dumps({"ok": False})}
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # DECLINED
-        if _rsvp_intent == "decline":
-            try:
-                invite = _get_pending_invite(from_phone)
-                if invite:
-                    _update_invite_status(invite["eventId"], from_phone, "DECLINED")
-                    if sms_enabled:
-                        try:
-                            send_sms(from_phone, "No worries. You'll hear from me for the next.")
-                        except Exception:
-                            logger.exception("sms_handler: declined SMS failed phone=...%s", from_phone[-4:])
-                else:
-                    current_event = _get_current_event()
-                    event_id = (current_event.get("eventSlug") or current_event.get("activeEventSlug") or "").strip()
-                    finalized = coerce_bool(current_event.get("attendanceFinalized", False))
-                    if event_id and (current_event.get("event_status") or "DRAFT").upper() in CONFIRMABLE_EVENT_STATES and not finalized:
-                        current_invite = _invites_table().get_item(
-                            Key={"eventId": event_id, "phone": from_phone}, ConsistentRead=True,
-                        ).get("Item") or {}
-                        if current_invite.get("status") == "CONFIRMED" and cutoff_reached(current_event, 24):
-                            _queue_host_request(from_phone, member, "CANCEL", "Cancel RSVP")
-                            if sms_enabled:
-                                send_sms(from_phone, "Let me see what I can do.")
-                            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-                        if (current_invite.get("status") or "").upper() == "CONFIRMED" and _cancel_confirmed_invite(event_id, from_phone):
-                            if sms_enabled:
-                                try:
-                                    send_sms(from_phone, "Got it — your RSVP is canceled and your spot is open.")
-                                except Exception:
-                                    logger.exception("sms_handler: cancellation SMS failed phone=...%s", from_phone[-4:])
-            except Exception:
-                logger.exception("sms_handler: DECLINED branch failed phone=...%s", from_phone[-4:])
-                message_id = _extract_inbound_message_id(body, event)
-                notice_id = message_id or from_phone
-                retention = 30 * 86400 if message_id else 86400
-                if sms_enabled and _claim_optional_reply(notice_id, "CANCEL_FAILURE_REPLY", retention):
-                    try:
-                        send_sms(from_phone, "I couldn't confirm your RSVP update. Please contact the host if you don't receive a cancellation confirmation.")
-                    except Exception:
-                        logger.exception("sms_handler: cancellation failure reply failed phone=...%s", from_phone[-4:])
-                return {"statusCode": 503, "body": json.dumps({"ok": False})}
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # IGNORE — social acknowledgments, no response needed
-        if normalized in IGNORE_KEYWORDS:
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # CORRECTION / HALLUCINATION ACCUSATION
-        if any(phrase in normalized for phrase in ("HALLUCINAT", "YOU'RE WRONG", "YOURE WRONG", "THAT'S WRONG", "THATS WRONG", "NOT TRUE", "MAKING IT UP")):
-            if sms_enabled:
-                try:
-                    send_sms(from_phone, "You're right — I'll stick to confirmed event details. What do you want to know?")
-                except Exception:
-                    logger.exception("sms_handler: correction SMS failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # RUNNING LATE
-        if any(phrase in normalized for phrase in RUNNING_LATE_KEYWORDS):
-            if sms_enabled:
-                try:
-                    ev = _get_current_event()
-                    started = datetime.now(timezone.utc) >= event_start(ev)
-                    if started and not ev.get("endTime"):
-                        _queue_host_request(from_phone, member, "HANDOFF", text[:500])
-                        send_sms(from_phone, "Let me check on that.")
-                    elif started:
-                        send_sms(from_phone, "It ends at " + _display_time(str(ev["endTime"])) + ".")
-                    else:
-                        send_sms(from_phone, "See you there.")
-                except Exception:
-                    logger.exception("sms_handler: running late SMS failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # COST / TICKET — only expose ticket URL to invited/confirmed members
-        if any(re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", normalized) for phrase in COST_KEYWORDS):
-            try:
-                ev = _get_current_event()
-                ticket_url = (ev.get("ticketUrl") or "").strip()
-
-                # Look up the member's actual current invite status for this event
-                # member_status is only available inside _build_event_context — not here
-                current_ev   = ev
-                ev_slug      = (current_ev.get("eventSlug") or current_ev.get("eventId") or "").strip()
-                invite_record = None
-                if ev_slug and from_phone:
-                    try:
-                        invite_record = _invites_table().get_item(
-                            Key={"eventId": ev_slug, "phone": from_phone}
-                        ).get("Item")
-                    except Exception:
-                        pass
-                invite_status = ((invite_record or {}).get("status") or "").upper()
-
-                if ticket_url and invite_status in LOGISTICS_ELIGIBLE_STATUSES:
-                    reply = f"Grab your ticket: {ticket_url}"
-                elif invite_status == "INVITED":
-                    reply = "Once you're confirmed, I'll send what you need."
-                elif invite_status in LOGISTICS_ELIGIBLE_STATUSES:
-                    reply = "Not up yet."
-                else:
-                    reply = "Not up yet."
-                if sms_enabled:
-                    send_sms(from_phone, reply)
-            except Exception:
-                logger.exception("sms_handler: cost reply failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # EXTRA GUESTS — one per invite, hard stop
-        if any(phrase in normalized for phrase in EXTRA_GUEST_KEYWORDS):
-            if sms_enabled:
-                try:
-                    send_sms(from_phone, "One guest per invite.")
-                except Exception:
-                    logger.exception("sms_handler: extra guest SMS failed phone=...%s", from_phone[-4:])
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-
-        arrangements = bool(_normalized_tokens(text) & {"TABLE", "SECTION", "VIP", "SECTIONS", "TABLES", "BOOTH", "CABANA", "CABANAS", "BOTTLE", "BOTTLES", "BIRTHDAY"}) or "GROUP PRIC" in normalized
-        if arrangements and (not _get_current_event().get("sectionInfo") or re.search(r"\b(book|reserve|want|need|birthday|group)\b", text, re.I)):
-            _queue_host_request(from_phone, member, "HANDOFF", text[:500])
-            if sms_enabled:
-                send_sms(from_phone, "I'll have the person handling that get back to you.")
-            return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-        # OPERATIONAL DETAILS — deterministic unknown handling
-        # Legacy event records may still carry one fact in the retired Jade Answers field,
-        # e.g. "Cash bar." Do not let Claude answer unrelated logistics such as
-        # hookah or food from brand story.
-        try:
-            tokens = _normalized_tokens(normalized)
-
-            # Privacy gate: deterministic operational answers must obey the same
-            # confirmation rules as Claude context. Invited-but-unconfirmed guests
-            # should not receive logistics from parkingInfo, sectionInfo, jadeNotes,
-            # ticketUrl, description, or similar event-private fields.
-            protected_operational_question = any((
-                _contains_topic(tokens, "FOOD"),
-                _contains_topic(tokens, "DRINK", "DRINKS", "BAR"),
-                _contains_topic(tokens, "HOOKAH"),
-                _contains_topic(tokens, "PARK", "PARKING"),
-                _contains_topic(tokens, "SECTION", "SECTIONS", "TABLE", "TABLES", "VIP", "BOOTH", "CABANA", "CABANAS"),
-            ))
-            invite_status = _get_current_invite_status(from_phone)
-            if protected_operational_question and invite_status not in LOGISTICS_ELIGIBLE_STATUSES:
-                if sms_enabled:
-                    send_sms(from_phone, "Once you're confirmed, I'll send what you need.")
-                return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
-            ev = _get_current_event()
-            # Free-text amenity notes need their full meaning, including negation.
-            # Let Jade interpret them instead of inferring availability from words.
-            needs_notes = _contains_topic(tokens, "FOOD", "DRINK", "DRINKS", "BAR", "HOOKAH")
-            operational_reply = None
-            detail_parts = []
-            if _contains_topic(tokens, "TIME", "WHEN", "START", "DOORS"):
-                start = _display_time(str(ev.get("startTime") or ""))
-                end = _display_time(str(ev.get("endTime") or ""))
-                if start and end:
-                    try:
-                        started = datetime.now(timezone.utc) >= event_start(ev)
-                    except (ValueError, TypeError, KeyError):
-                        started = False
-                    detail_parts.append(f"It ends at {end}." if started else f"{start}–{end}.")
-                elif start:
-                    detail_parts.append(f"Doors at {start}.")
-            if _contains_topic(tokens, "PARK", "PARKING"):
-                parking_val = (ev.get("parkingInfo") or ev.get("parking_info") or "").strip()
-                if parking_val:
-                    detail_parts.append(parking_val if parking_val.endswith(".") else f"{parking_val}.")
-                else:
-                    needs_notes = True
-            if _contains_topic(tokens, "SECTION", "SECTIONS", "TABLE", "TABLES", "VIP", "BOOTH", "CABANA", "CABANAS"):
-                section_val = (ev.get("sectionInfo") or ev.get("section_info") or "").strip()
-                if section_val:
-                    detail_parts.append(section_val if section_val.endswith(".") else f"{section_val}.")
-                else:
-                    needs_notes = True
-            if detail_parts and not needs_notes:
-                operational_reply = " ".join(detail_parts[:4]).strip()
-                if sms_enabled:
-                    send_sms(from_phone, operational_reply)
-                return {"statusCode": 200, "body": json.dumps({"ok": True})}
-        except Exception:
-            logger.exception("sms_handler: operational detail guard failed phone=...%s", from_phone[-4:])
-
-        mode = "ambiguous" if normalized in AMBIGUOUS_KEYWORDS else "general"
-        try:
-            reply = _claude(text, mode=mode, member=member)
-            delivery = "SMS send"
-        except Exception:
-            logger.exception("sms_handler: %s Jade call failed phone=...%s", mode.upper(), from_phone[-4:])
-            reply = "Tell me yes if you want me to hold it." if mode == "ambiguous" else "Soon as I know."
-            delivery = "fallback SMS"
-
-        if sms_enabled and reply:
-            try:
-                send_sms(from_phone, reply)
-            except Exception:
-                logger.exception("sms_handler: %s %s failed phone=...%s", mode, delivery, from_phone[-4:])
-
-        return {"statusCode": 200, "body": json.dumps({"ok": True})}
-
+            return _ack()
+        return _route_member_message(from_phone, member, text, normalized, sms_enabled, body, event)
     except Exception:
-        # Outer catch: something went very wrong (bad JSON, normalize failure, etc.)
-        # Allow retry after an unexpected processing failure.
         logger.exception("sms_handler: unhandled top-level exception")
         return {"statusCode": 503, "body": json.dumps({"ok": False})}
 

@@ -115,6 +115,17 @@ def _calc_invite_suggestion(
     }
 
 
+def wave_capacity_inputs(analytics, already_invited, show_rate):
+    """Use the same headcount and response sample for preview and delivery."""
+    return {
+        "confirmed": analytics.get("confirmedHeadcount", analytics.get("confirmed", 0) + analytics.get("plusOneRisk", 0)),
+        "already_invited": already_invited,
+        "actual_confirm_rate": analytics.get("confirmRate"),
+        "actual_show_rate": show_rate,
+        "responses": analytics.get("confirmed", 0) + analytics.get("declined", 0),
+    }
+
+
 def _resolve_wave_capacity(
     capacity: int,
     wave_number: int,
