@@ -7,6 +7,7 @@ cross-table/data-integrity contradictions. It NEVER writes, updates, or deletes.
 Examples:
   python backend/tools/production_reconcile.py --region us-east-1
   python backend/tools/production_reconcile.py --profile prod-admin --json report.json
+  python backend/tools/production_reconcile.py --profile prod-admin --details
   python backend/tools/production_reconcile.py --fail-on-error
 """
 from __future__ import annotations
@@ -82,6 +83,11 @@ def _parse_time(value: Any) -> datetime | None:
         return None
 
 
+def _checkin_expected(value: Any, now: datetime) -> bool:
+    attended = _parse_time(value)
+    return not attended or (now - attended.astimezone(timezone.utc)).total_seconds() <= 91 * 86400
+
+
 def _phone_ref(phone: Any) -> str:
     raw = str(phone or "").strip()
     if not raw:
@@ -104,30 +110,8 @@ def _finding(severity: str, code: str, entity: str, message: str, **details: Any
     return Finding(severity=severity, code=code, entity=entity, message=message, details=details)
 
 
-def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | None = None) -> dict[str, Any]:
-    """Analyze an in-memory snapshot. Pure function: no AWS calls or mutations."""
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-
-    members = list(snapshot.get("members") or [])
-    events = list(snapshot.get("events") or [])
-    invites = list(snapshot.get("invites") or [])
-    jobs = list(snapshot.get("jobs") or [])
-    checkins = list(snapshot.get("checkins") or [])
-    approvals = list(snapshot.get("pending_approvals") or [])
-
+def _check_members(members: list[dict[str, Any]], now: datetime) -> list[Finding]:
     findings: list[Finding] = []
-    member_by_phone = {str(x.get("phone") or ""): x for x in members if x.get("phone")}
-    event_by_id = {str(x.get("eventId") or ""): x for x in events if x.get("eventId")}
-    canonical_events = [x for x in events if str(x.get("eventId") or "") != "current"]
-    checkin_keys = {
-        (str(x["eventId"]), str(x["phone"]))
-        for x in checkins if x.get("eventId") and x.get("phone")
-    }
-    job_ids = {str(x["jobId"]) for x in jobs if x.get("jobId")}
-
-    # Members: consent/status invariants and suspicious duplicate identities.
     identity_groups: dict[tuple[str, str, str], set[str]] = defaultdict(set)
     for m in members:
         phone = str(m.get("phone") or "")
@@ -163,8 +147,11 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
                 "Multiple phone records share the same normalized first/last name and ZIP.",
                 zipCode=zip_code or "Unknown", phones=[_phone_ref(p) for p in sorted(phones)], count=len(phones),
             ))
+    return findings
 
-    # Event topology: one canonical LIVE/active event and a coherent current pointer.
+
+def _check_event_topology(canonical_events: list[dict[str, Any]], event_by_id: Mapping[str, dict[str, Any]]) -> list[Finding]:
+    findings: list[Finding] = []
     live_events = [e for e in canonical_events if str(e.get("event_status") or "").upper() == "LIVE"]
     active_events = [e for e in canonical_events if _truthy(e.get("active"))]
     if len(live_events) > 1:
@@ -207,8 +194,11 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
     elif live_events or active_events:
         findings.append(_finding("ERROR", "EVENT_POINTER_MISSING", "event:current",
                                  "A LIVE/active event exists but the current pointer has no activeEventSlug."))
+    return findings
 
-    # Pending host approvals must correspond to a still-reviewable PENDING member.
+
+def _check_approvals(approvals: list[dict[str, Any]], member_by_phone: Mapping[str, dict[str, Any]], now: datetime) -> list[Finding]:
+    findings: list[Finding] = []
     for p in approvals:
         member_phone = str(p.get("memberPhone") or "")
         ref = _phone_ref(member_phone)
@@ -230,6 +220,112 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
                                      "Pending approval exists for a member who is no longer reviewable or the approval itself has expired.",
                                      memberStatus=status, memberExpired=member_expired,
                                      approvalExpired=approval_expired))
+    return findings
+
+
+def _check_checkins(checkins: list[dict[str, Any]], invite_by_key: Mapping[tuple[str, str], dict[str, Any]]) -> list[Finding]:
+    findings: list[Finding] = []
+    for chk in checkins:
+        event_id = str(chk.get("eventId") or "")
+        phone = str(chk.get("phone") or "")
+        plus_one = phone.startswith("PLUSONE#")
+        if plus_one:
+            phone = str(chk.get("sponsorPhone") or phone.removeprefix("PLUSONE#"))
+        inv = invite_by_key.get((event_id, phone))
+        ref = f"{_event_ref(event_id)}/{_phone_ref(phone)}"
+        if plus_one:
+            if not inv:
+                findings.append(_finding("ERROR", "PLUS_ONE_CHECKIN_ORPHAN", ref,
+                                         "+1 check-in has no sponsor invite."))
+            elif not inv.get("plusOneAttendedAt"):
+                findings.append(_finding("ERROR", "PLUS_ONE_CHECKIN_FLAG_DRIFT", ref,
+                                         "+1 check-in exists but sponsor invite lacks plusOneAttendedAt."))
+        else:
+            if not inv:
+                findings.append(_finding("ERROR", "CHECKIN_ORPHAN", ref,
+                                         "Member check-in has no matching invite."))
+            elif str(inv.get("status") or "").upper() != "ATTENDED":
+                findings.append(_finding("ERROR", "CHECKIN_STATUS_DRIFT", ref,
+                                         "Member check-in exists but invite is not ATTENDED.",
+                                         inviteStatus=str(inv.get("status") or "")))
+    return findings
+
+
+def _check_member_counters(invite_counts_by_phone: Mapping[str, Counter], member_by_phone: Mapping[str, dict[str, Any]]) -> list[Finding]:
+    findings: list[Finding] = []
+    for phone, expected in invite_counts_by_phone.items():
+        member = member_by_phone.get(phone)
+        if not member:
+            continue
+        for field in ("invitedCount", "confirmedCount", "attendedCount", "noShowCount"):
+            actual = _int(member.get(field))
+            wanted = expected[field]
+            if actual < wanted:
+                findings.append(_finding("WARN", "MEMBER_COUNTER_UNDERCOUNT", _phone_ref(phone),
+                                         "Member lifetime counter is lower than surviving invite history; hard-deleted history can explain overcounts, not undercounts.",
+                                         field=field, stored=actual, minimumDerived=wanted))
+    return findings
+
+
+def _check_jobs(jobs: list[dict[str, Any]], invites_by_job: Counter, sms_sent_by_job: Counter, now: datetime) -> list[Finding]:
+    findings: list[Finding] = []
+    for j in jobs:
+        job_id = str(j.get("jobId") or "")
+        status = str(j.get("status") or "").upper()
+        if str(j.get("kind") or "") in {"PREVIEW_LOCK", "ACCESS_REPLY_LIMIT", "INBOUND_RECEIPT"}:
+            continue
+        updated = _parse_time(j.get("updatedAt") or j.get("submittedAt"))
+        age_minutes = None
+        if updated:
+            age_minutes = max(0, int((now - updated.astimezone(timezone.utc)).total_seconds() // 60))
+        if status in OPEN_JOB_STATUSES and age_minutes is not None and age_minutes >= 30:
+            findings.append(_finding("ERROR", "INVITE_JOB_STUCK", _job_ref(job_id),
+                                     "Invite job is still open after 30 minutes.", status=status, ageMinutes=age_minutes))
+        if status == "COMPLETE" and not j.get("completedAt"):
+            findings.append(_finding("WARN", "INVITE_JOB_COMPLETE_MISSING_TIMESTAMP", _job_ref(job_id),
+                                     "Completed invite job has no completedAt timestamp."))
+        # Only compare successful-row lower bounds; failed provider sends may delete rows by design.
+        written = _int(j.get("invitesWritten"), -1)
+        if written >= 0 and invites_by_job[job_id] > written:
+            findings.append(_finding("ERROR", "INVITE_JOB_COUNTER_UNDERCOUNT", _job_ref(job_id),
+                                     "Job invitesWritten is lower than surviving invite rows for the job.",
+                                     stored=written, survivingRows=int(invites_by_job[job_id])))
+        sent = _int(j.get("smsSent"), -1)
+        if sent >= 0 and sms_sent_by_job[job_id] > sent:
+            findings.append(_finding("ERROR", "INVITE_JOB_SMS_UNDERCOUNT", _job_ref(job_id),
+                                     "Job smsSent is lower than invite rows carrying send evidence.",
+                                     stored=sent, survivingSentRows=int(sms_sent_by_job[job_id])))
+    return findings
+
+
+def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | None = None) -> dict[str, Any]:
+    """Analyze an in-memory snapshot. Pure function: no AWS calls or mutations."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    members = list(snapshot.get("members") or [])
+    events = list(snapshot.get("events") or [])
+    invites = list(snapshot.get("invites") or [])
+    jobs = list(snapshot.get("jobs") or [])
+    checkins = list(snapshot.get("checkins") or [])
+    approvals = list(snapshot.get("pending_approvals") or [])
+
+    findings: list[Finding] = []
+    member_by_phone = {str(x.get("phone") or ""): x for x in members if x.get("phone")}
+    event_by_id = {str(x.get("eventId") or ""): x for x in events if x.get("eventId")}
+    canonical_events = [x for x in events if str(x.get("eventId") or "") != "current"]
+    checkin_keys = {
+        (str(x["eventId"]), str(x["phone"]))
+        for x in checkins if x.get("eventId") and x.get("phone")
+    }
+    job_ids = {str(x["jobId"]) for x in jobs if x.get("jobId")}
+
+    findings.extend(_check_members(members, now))
+
+    findings.extend(_check_event_topology(canonical_events, event_by_id))
+
+    findings.extend(_check_approvals(approvals, member_by_phone, now))
 
     # Invite/check-in/attendance consistency and finalized-event settlement.
     invite_by_key = {}
@@ -257,9 +353,7 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
             invite_counts_by_phone[phone]["invitedCount"] += 1
         if status in CONFIRMED_FAMILY:
             invite_counts_by_phone[phone]["confirmedCount"] += 1
-            confirmed_heads_by_event[event_id] += 1
-            if plus_name:
-                confirmed_heads_by_event[event_id] += 1
+            confirmed_heads_by_event[event_id] += 1 + bool(plus_name)
         if inv.get("deliveredAt"):
             delivered_by_event[event_id] += 1
 
@@ -273,9 +367,7 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
             if not inv.get("attendedAt"):
                 findings.append(_finding("ERROR", "ATTENDED_MISSING_TIMESTAMP", ref,
                                          "ATTENDED invite is missing attendedAt."))
-            attended_at = _parse_time(inv.get("attendedAt"))
-            checkin_should_exist = not attended_at or (now - attended_at.astimezone(timezone.utc)).total_seconds() <= 91 * 86400
-            if checkin_should_exist and (event_id, phone) not in checkin_keys:
+            if _checkin_expected(inv.get("attendedAt"), now) and (event_id, phone) not in checkin_keys:
                 findings.append(_finding("ERROR", "ATTENDED_MISSING_CHECKIN", ref,
                                          "Recent ATTENDED invite has no corresponding check-in row."))
             if inv.get("noShowAt"):
@@ -303,9 +395,7 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
             findings.append(_finding("ERROR", "PLUS_ONE_STATUS_WITHOUT_NAME", ref,
                                      "+1 attendance state exists without a +1 name."))
         plus_checkin_key = (event_id, f"PLUSONE#{phone}")
-        plus_attended_at = _parse_time(inv.get("plusOneAttendedAt"))
-        plus_checkin_should_exist = not plus_attended_at or (now - plus_attended_at.astimezone(timezone.utc)).total_seconds() <= 91 * 86400
-        if plus_attended and plus_checkin_should_exist and plus_checkin_key not in checkin_keys:
+        if plus_attended and _checkin_expected(inv.get("plusOneAttendedAt"), now) and plus_checkin_key not in checkin_keys:
             findings.append(_finding("ERROR", "PLUS_ONE_ATTENDED_MISSING_CHECKIN", ref,
                                      "Recent +1 attendance has no +1 check-in row."))
         if plus_noshow and plus_checkin_key in checkin_keys:
@@ -325,43 +415,9 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
                                          "Recent invite row references an invite job that is missing before normal job TTL.",
                                          eventId=event_id, phone=phone_ref))
 
-    # Check-in rows should point back to coherent invites.
-    for chk in checkins:
-        event_id = str(chk.get("eventId") or "")
-        phone = str(chk.get("phone") or "")
-        if phone.startswith("PLUSONE#"):
-            sponsor = str(chk.get("sponsorPhone") or phone.removeprefix("PLUSONE#"))
-            inv = invite_by_key.get((event_id, sponsor))
-            ref = f"{_event_ref(event_id)}/{_phone_ref(sponsor)}"
-            if not inv:
-                findings.append(_finding("ERROR", "PLUS_ONE_CHECKIN_ORPHAN", ref,
-                                         "+1 check-in has no sponsor invite."))
-            elif not inv.get("plusOneAttendedAt"):
-                findings.append(_finding("ERROR", "PLUS_ONE_CHECKIN_FLAG_DRIFT", ref,
-                                         "+1 check-in exists but sponsor invite lacks plusOneAttendedAt."))
-        else:
-            inv = invite_by_key.get((event_id, phone))
-            ref = f"{_event_ref(event_id)}/{_phone_ref(phone)}"
-            if not inv:
-                findings.append(_finding("ERROR", "CHECKIN_ORPHAN", ref,
-                                         "Member check-in has no matching invite."))
-            elif str(inv.get("status") or "").upper() != "ATTENDED":
-                findings.append(_finding("ERROR", "CHECKIN_STATUS_DRIFT", ref,
-                                         "Member check-in exists but invite is not ATTENDED.",
-                                         inviteStatus=str(inv.get("status") or "")))
+    findings.extend(_check_checkins(checkins, invite_by_key))
 
-    # Stored counters are derived data: drift is a reconciliation warning, not automatic corruption.
-    for phone, expected in invite_counts_by_phone.items():
-        member = member_by_phone.get(phone)
-        if not member:
-            continue
-        for field in ("invitedCount", "confirmedCount", "attendedCount", "noShowCount"):
-            actual = _int(member.get(field))
-            wanted = expected[field]
-            if actual < wanted:
-                findings.append(_finding("WARN", "MEMBER_COUNTER_UNDERCOUNT", _phone_ref(phone),
-                                         "Member lifetime counter is lower than surviving invite history; hard-deleted history can explain overcounts, not undercounts.",
-                                         field=field, stored=actual, minimumDerived=wanted))
+    findings.extend(_check_member_counters(invite_counts_by_phone, member_by_phone))
 
     for e in canonical_events:
         event_id = str(e.get("eventId") or "")
@@ -387,33 +443,7 @@ def reconcile(snapshot: Mapping[str, list[dict[str, Any]]], *, now: datetime | N
                                          "Event deliveredCount differs from invites with deliveredAt.",
                                          stored=actual, derived=wanted))
 
-    # Operational invite jobs: flag stuck jobs conservatively after 30 minutes.
-    for j in jobs:
-        job_id = str(j.get("jobId") or "")
-        status = str(j.get("status") or "").upper()
-        if str(j.get("kind") or "") in {"PREVIEW_LOCK", "ACCESS_REPLY_LIMIT", "INBOUND_RECEIPT"}:
-            continue
-        updated = _parse_time(j.get("updatedAt") or j.get("submittedAt"))
-        age_minutes = None
-        if updated:
-            age_minutes = max(0, int((now - updated.astimezone(timezone.utc)).total_seconds() // 60))
-        if status in OPEN_JOB_STATUSES and age_minutes is not None and age_minutes >= 30:
-            findings.append(_finding("ERROR", "INVITE_JOB_STUCK", _job_ref(job_id),
-                                     "Invite job is still open after 30 minutes.", status=status, ageMinutes=age_minutes))
-        if status == "COMPLETE" and not j.get("completedAt"):
-            findings.append(_finding("WARN", "INVITE_JOB_COMPLETE_MISSING_TIMESTAMP", _job_ref(job_id),
-                                     "Completed invite job has no completedAt timestamp."))
-        # Only compare successful-row lower bounds; failed provider sends may delete rows by design.
-        written = _int(j.get("invitesWritten"), -1)
-        if written >= 0 and invites_by_job[job_id] > written:
-            findings.append(_finding("ERROR", "INVITE_JOB_COUNTER_UNDERCOUNT", _job_ref(job_id),
-                                     "Job invitesWritten is lower than surviving invite rows for the job.",
-                                     stored=written, survivingRows=int(invites_by_job[job_id])))
-        sent = _int(j.get("smsSent"), -1)
-        if sent >= 0 and sms_sent_by_job[job_id] > sent:
-            findings.append(_finding("ERROR", "INVITE_JOB_SMS_UNDERCOUNT", _job_ref(job_id),
-                                     "Job smsSent is lower than invite rows carrying send evidence.",
-                                     stored=sent, survivingSentRows=int(sms_sent_by_job[job_id])))
+    findings.extend(_check_jobs(jobs, invites_by_job, sms_sent_by_job, now))
 
     severity_order = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(key=lambda f: (severity_order.get(f.severity, 9), f.code, f.entity))
@@ -459,13 +489,29 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"Not JSON serializable: {type(value).__name__}")
 
 
+def _aggregate_report(report: Mapping[str, Any]) -> dict[str, Any]:
+    counts = Counter((f["severity"], f["code"]) for f in report["findings"])
+    return {
+        "generatedAt": report["generatedAt"],
+        "readOnly": report["readOnly"],
+        "tableCounts": report["tableCounts"],
+        "summary": report["summary"],
+        "findingCounts": [
+            {"severity": severity, "code": code, "count": count}
+            for (severity, code), count in sorted(counts.items())
+        ],
+    }
+
+
 def _print_human(report: Mapping[str, Any]) -> None:
     counts = report["tableCounts"]
     summary = report["summary"]
     print("RSVP Society production reconciliation — READ ONLY")
     print("Tables: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
     print(f"Findings: errors={summary['errors']} warnings={summary['warnings']} total={summary['findings']}")
-    for f in report["findings"]:
+    for entry in report.get("findingCounts", ()):
+        print(f"[{entry['severity']}] {entry['code']}: {entry['count']}")
+    for f in report.get("findings", ()):
         details = f.get("details") or {}
         suffix = f" | {json.dumps(details, default=_json_default, sort_keys=True)}" if details else ""
         print(f"[{f['severity']}] {f['code']} {f['entity']}: {f['message']}{suffix}")
@@ -475,7 +521,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only RSVP Society production data reconciliation")
     parser.add_argument("--region", default=os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1")
     parser.add_argument("--profile", default=os.getenv("AWS_PROFILE") or None)
-    parser.add_argument("--json", dest="json_path", help="Also write the redacted report to this JSON file")
+    parser.add_argument("--json", dest="json_path", help="Write the report to this JSON file")
+    parser.add_argument("--details", action="store_true", help="Include sensitive per-record diagnostics for local review only")
     parser.add_argument("--fail-on-error", action="store_true", help="Exit 2 when reconciliation errors are found")
     for key, default in DEFAULT_TABLES.items():
         env_name = {
@@ -485,10 +532,14 @@ def main(argv: Iterable[str] | None = None) -> int:
         }[key]
         parser.add_argument(f"--{key.replace('_', '-')}-table", default=os.getenv(env_name, default))
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.details and os.getenv("GITHUB_ACTIONS") == "true":
+        parser.error("--details is not permitted in GitHub Actions")
     table_names = {key: getattr(args, f"{key}_table") for key in DEFAULT_TABLES}
 
     snapshot = load_snapshot(region=args.region, profile=args.profile, table_names=table_names)
     report = reconcile(snapshot)
+    if not args.details:
+        report = _aggregate_report(report)
     _print_human(report)
     if args.json_path:
         Path(args.json_path).write_text(json.dumps(report, indent=2, default=_json_default) + "\n", encoding="utf-8")

@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import io
+import json
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -237,6 +241,44 @@ class ReconcileContract(unittest.TestCase):
             {"field": "attendedCount", "stored": 0, "minimumDerived": 1},
             {"field": "noShowCount", "stored": -1, "minimumDerived": 0},
         ])
+
+    def test_cli_publishes_only_aggregate_counts(self):
+        snap = clean_snapshot()
+        member = snap["members"][0]
+        member.update(optOut=True, status="PRIVATE_STATUS")
+        snap["members"].append(dict(member, phone="+15025550001"))
+        snap["events"][0]["activeEventSlug"] = "PRIVATE_EVENT"
+        snap["jobs"] = [{"jobId": "PRIVATE_JOB", "status": "COMPLETE"}]
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, patch.object(pr, "load_snapshot", return_value=snap), \
+                patch.dict(pr.os.environ, {"GITHUB_ACTIONS": "true"}), redirect_stdout(stdout):
+            path = Path(directory) / "report.json"
+            self.assertEqual(pr.main(["--json", str(path), "--fail-on-error"]), 2)
+            raw = path.read_text()
+        report = json.loads(raw)
+        self.assertEqual(set(report), {"generatedAt", "readOnly", "tableCounts", "summary", "findingCounts"})
+        self.assertEqual(sum(entry["count"] for entry in report["findingCounts"]), report["summary"]["findings"])
+        counts = {entry["code"]: entry["count"] for entry in report["findingCounts"]}
+        self.assertEqual(counts["MEMBER_CONSENT_CONFLICT"], 2)
+        self.assertEqual(counts["MEMBER_POSSIBLE_DUPLICATE_IDENTITY"], 1)
+        for secret in ("+15025551212", "...1212", "8bdea123", "40205", "identity:",
+                       "Jordan", "Smith", "PRIVATE_STATUS", "PRIVATE_EVENT", "PRIVATE_JOB"):
+            self.assertNotIn(secret, raw + stdout.getvalue())
+        self.assertIn("[ERROR] MEMBER_CONSENT_CONFLICT: 2", stdout.getvalue())
+
+    def test_cli_details_are_local_only(self):
+        stdout = io.StringIO()
+        snap = clean_snapshot()
+        snap["members"][0]["optOut"] = True
+        with patch.object(pr, "load_snapshot", return_value=snap) as load:
+            with patch.dict(pr.os.environ, {"GITHUB_ACTIONS": "true"}), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    pr.main(["--details"])
+                self.assertEqual(error.exception.code, 2)
+                load.assert_not_called()
+            with patch.dict(pr.os.environ, {"GITHUB_ACTIONS": "false"}), redirect_stdout(stdout):
+                self.assertEqual(pr.main(["--details"]), 0)
+        self.assertIn("phone:8bdea123:...1212", stdout.getvalue())
 
     def test_manual_github_workflow_is_read_only_and_does_not_block_by_default(self):
         workflow = (HERE.parents[1] / ".github" / "workflows" / "reconcile-production.yml").read_text()
