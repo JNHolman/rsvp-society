@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -58,5 +60,18 @@ admin_text = (ROOT / 'backend' / 'lambda' / 'admin_handler.py').read_text()
 assert 'ROUTES =' in admin_text
 assert 'get_public_event' in admin_text
 assert 'record_member_attendance' in admin_text
+
+terraform_text = (ROOT / 'backend' / 'terraform' / 'main.tf').read_text()
+public_permission = re.search(
+    r'resource "aws_lambda_permission" "allow_apigw_public" \{(.*?)\n\}', terraform_text, re.S
+)
+assert public_permission, 'Missing public API invoke permission'
+permission_body = public_permission.group(1)
+routes = re.search(r'for_each\s*=\s*toset\((\[.*?\])\)', permission_body)
+assert routes and set(json.loads(routes.group(1))) == {'health', 'event', 'event/current'}
+assert re.search(r'function_name\s*=\s*aws_lambda_function\.admin_handler\.function_name', permission_body)
+assert re.search(r'principal\s*=\s*"apigateway\.amazonaws\.com"', permission_body)
+assert re.search(r'action\s*=\s*"lambda:InvokeFunction"', permission_body)
+assert '${aws_api_gateway_rest_api.api.execution_arn}/${aws_api_gateway_stage.prod.stage_name}/GET/${each.value}' in permission_body
 
 print('runtime checks passed')
