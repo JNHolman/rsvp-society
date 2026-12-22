@@ -117,14 +117,18 @@ The website and Quo webhooks use the same API. Outbound texts are sent directly 
 
 ## Security and operations
 
-- Authenticated administrative routes, [function-specific IAM roles](backend/terraform/iam_per_function.tf) and Secrets Manager protect access to backend operations and credentials.
-- [AWS WAF](backend/terraform/main.tf) checks the CloudFront origin header and rate-limits sensitive API routes.
-- [Timestamped HMAC verification](backend/lambda/sms_webhook.py) checks inbound SMS webhooks. Opting out stops future invitations and reminders while preserving attendance history.
-- DynamoDB point-in-time recovery protects key records; the [audit log](backend/terraform/audit_log.tf) has a defined retention period.
-- [CloudWatch dashboards and alerts](backend/terraform/cloudwatch_dashboard.tf) cover API and Lambda errors, throttling, latency and scheduled workflow failures.
-- A [read-only reconciliation workflow](.github/workflows/reconcile-production.yml) checks production records for inconsistencies without changing them.
+The platform holds member contact details, attendance history and event locations. I designed security around who can access that information, who can change guest records and how the system handles untrusted requests.
 
-Superseded photo versions and Lambda logs have 30-day retention settings. Routine guest-list changes and duplicate suppression don't require a language model.
+| Security decision | Why I chose it and what it costs |
+| --- | --- |
+| Host access | A [shared administrative token](backend/lambda/admin_handler.py), checked on protected routes, keeps access simple for a host-managed platform. It does not provide individual staff identities or per-user permissions. |
+| Limit access within AWS | [Function-specific IAM roles](backend/terraform/iam_per_function.tf) restrict which tables and secrets each Lambda can use. Secrets Manager keeps credentials out of the application source. Separate policies require more maintenance but reduce the impact of a compromised function. |
+| Protect the API | [CloudFront](backend/terraform/cloudfront_api.tf) and [AWS WAF](backend/terraform/main.tf) use an origin-verification header and rate limits on sensitive routes to reduce direct API bypass and request abuse. These controls complement rather than replace application authentication. |
+| Verify incoming texts | [Timestamped HMAC signatures](backend/lambda/sms_webhook.py) verify message authenticity and limit replay exposure. [Inbound receipts](backend/lambda/sms_handler.py) suppress duplicate processing of identified messages and allow retries after failures; opt-outs remain independent of receipt storage. |
+| Protect guest privacy | Venue-release rules withhold saved location fields from the context sent to Claude until the member is eligible. The application, not the model, controls membership and reservations. Photos use encrypted S3 storage with public bucket access blocked; CloudFront provides delivery, rather than making the bucket public. |
+| Preserve records and accountability | DynamoDB point-in-time recovery helps recover key records. The [audit trail](backend/lambda/audit_log.py) records administrative actions with a token fingerprint and a one-year expiration policy. Audit writes are best-effort so a logging outage does not block event operations, but that means the trail is not guaranteed to be complete. |
+
+[CloudWatch dashboards and alerts](backend/terraform/cloudwatch_dashboard.tf) track API and Lambda errors, throttling, latency, rejected webhook signatures and scheduled workflow failures. A [read-only reconciliation workflow](.github/workflows/reconcile-production.yml) checks production records for inconsistencies without changing them. Superseded photo versions and Lambda logs have 30-day retention settings. Opting out stops future invitations and reminders while preserving attendance history.
 
 ## Testing and delivery
 
