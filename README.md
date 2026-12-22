@@ -13,7 +13,7 @@ RSVP Society gives the host one place to manage that process, from the first mem
 1. **Request membership.** Someone requests to join, and the host reviews their request.
 2. **Receive an invitation.** Selected members receive invitations in stages, starting with priority members.
 3. **RSVP by text.** Members confirm, decline, ask questions or arrange to bring a guest by texting Jade, the Society's AI concierge.
-4. **Get event details.** Guests receive the location by text at the time set by the host.
+4. **Get event details.** Jade can share the location by text once the host's release rules allow it.
 5. **Check in at the door.** The host records attendance for members and their guests.
 
 Members remain part of the community between events. The host can use attendance history to prioritize future invitations and identify non-member guests who may be a good fit for the community.
@@ -36,7 +36,9 @@ Two examples from the [message handler](backend/lambda/sms_handler.py):
 | Can I bring two guests? | One guest per invite. | Enforces the guest limit. |
 | Can I book a table? | I'll have the person handling that get back to you. | Creates a request for the host. |
 
-I wanted Jade to feel like part of the event. I use [Claude](backend/lambda/jade_service.py) for conversational responses, but membership, reservations and event rules stay under the application's or the host's control.
+I wanted Jade to feel like part of the event, so I use [Claude](backend/lambda/jade_service.py) when a conversation needs more than a fixed response. If an invited member asks whether a blazer fits the evening, for example, Claude can use the saved dress code, event style and invitation status to help answer. The application withholds the stored venue and address fields until the member is eligible to see them. [Jade's instructions](backend/lambda/jade_prompt.py) tell the model to stick to recorded facts rather than make up a dress code or guess a location. When Claude returns a handoff, the application creates a request for the host.
+
+The host can also ask Jade to [draft an invitation and two reminders](backend/lambda/admin_event_routes.py), then review and edit those messages in the dashboard before sending. Drafting does not send messages. Membership approvals, guest-list changes and event rules remain under the application's or the host's control.
 
 ## Running an event
 
@@ -45,10 +47,10 @@ The dashboard lets the host manage membership requests, member tiers, event sett
 | Feature | Why it matters |
 | --- | --- |
 | Approved membership | Build an ongoing community instead of collecting a separate list for each event. |
-| Invitation waves | Give priority members the first opportunity to respond, then expand to other eligible members. Preview audiences, recheck eligibility and control automated waves. |
+| Invitation waves | Prioritize members using attendance history and host-set tiers, then expand to other eligible members. The host can preview the audience, exclude individual members and control automated waves. |
 | Attendance forecasting | The host sets an expected attendance rate. The application uses that rate and venue capacity to calculate a [confirmation target](backend/lambda/capacity_policy.py) that accounts for expected no-shows. This RSVP target can exceed venue capacity; it is not a physical occupancy limit. |
 | Guest management | Track +1s, guest changes, cancellations and cutoffs alongside member confirmations. |
-| Venue release | Choose when guests receive the location: at invitation, at confirmation or starting 48 hours before the event for confirmed guests ([venue policy](backend/lambda/event_policy.py)). |
+| Venue release | Choose when eligible guests can receive the location: at invitation, at confirmation or starting 48 hours before the event for confirmed guests ([venue policy](backend/lambda/event_policy.py)). |
 | Door check-in | Record who actually attended, distinguish members from non-member guests and use attendance history for future invitations. |
 
 I designed the platform around one active event at a time, with past event records available when planning the next one.
@@ -67,12 +69,13 @@ I chose serverless AWS services because event activity is concentrated around in
 
 ```mermaid
 flowchart TD
-    Site["Website and host dashboard<br/>Netlify frontend"]
-    Quo["Quo SMS"]
+    Site["Website and host dashboard<br/>Netlify frontend package"]
+    QuoIn["Quo SMS (inbound)"]
+    QuoOut["Quo SMS (outbound)"]
     Claude["Anthropic Claude"]
 
     Site -->|HTTPS| Edge
-    Quo -->|Signed webhooks| Edge
+    QuoIn -->|Signed webhooks| Edge
 
     subgraph AWS["AWS"]
         Edge["CloudFront"]
@@ -89,9 +92,10 @@ flowchart TD
     end
 
     Lambda <-->|Conversation context| Claude
+    Lambda -->|Send messages| QuoOut
 ```
 
-The website and incoming SMS messages use the same API. Lambda functions apply event rules, save guest-list changes, send replies through Quo and call Claude for conversational responses. Photos are served separately through CloudFront and S3. Secrets Manager supplies credentials.
+The website and Quo webhooks use the same API. Outbound texts are sent directly through Quo's API. Photos are served separately through CloudFront and S3. Secrets Manager supplies credentials.
 
 | Component | Responsibility |
 | --- | --- |
@@ -108,7 +112,7 @@ The website and incoming SMS messages use the same API. Lambda functions apply e
 ## Security and operations
 
 - Authenticated administrative routes and function-specific IAM roles limit access to backend operations.
-- Timestamped HMAC verification protects inbound SMS webhooks. Consent and opt-out checks govern outbound messages.
+- Timestamped HMAC verification checks inbound SMS webhooks. Consent and opt-out checks govern outbound messages; opting out preserves the member's attendance history while excluding opted-out members from future invitations and reminders.
 - Secrets Manager stores credentials. Event policies control when Jade can disclose venue information.
 - DynamoDB point-in-time recovery and retention settings protect important records, including the audit trail.
 - [CloudWatch dashboards and alerts](backend/terraform/cloudwatch_dashboard.tf) cover API and Lambda errors, throttling, latency and scheduled workflow failures.
