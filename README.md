@@ -1,91 +1,85 @@
 # RSVP Society
 
-**A private event operations platform for managing a curated guest experience from membership through attendance.**
+**A private event platform for managing membership, invitations and guest communication.**
 
-Private events become difficult to manage long before anyone reaches the door. Hosts need to build a trusted audience, decide who should be invited first, manage limited capacity, track replies and guests, communicate changes and know who actually attended.
+After years of promoting events, I wanted a better way to manage invitations, guest lists and attendance. Putting together a good event is about bringing the right people together, knowing who is coming and keeping things organized when plans change.
 
-RSVP Society brings that work into one system. Members request access and join a reusable community after approval. Hosts create events and select audiences, invitation waves expand as capacity remains, guests RSVP and manage +1s by text, and check-in records actual attendance.
+RSVP Society gives the host one place to manage that process, from the first membership request to the last guest at the door. Members interact by text, while the host manages the community, invitations and attendance through a web dashboard.
 
-## What it solves
+## The guest experience
 
-- **Reusable membership:** Build an approved community instead of rebuilding a guest list for every event.
-- **Prioritized invitations:** Give stronger audiences the first opportunity before expanding invitations to additional eligible members.
-- **Live guest management:** Keep RSVPs, +1s, cancellations and expected attendance connected as the event changes.
-- **Less manual texting:** Let Jade handle routine guest communication while the host retains decisions and exceptions.
-- **Private event control:** Release venue details according to event policy instead of exposing them publicly.
-- **Attendance intelligence:** Use check-in history to inform future invitation priority.
+1. **Request membership.** A prospective member submits an access request for the host to review.
+2. **Receive an invitation.** Approved members receive invitations in waves based on their eligibility and priority.
+3. **RSVP by text.** Members confirm, decline, ask questions or arrange a +1 with Jade, the Society's text host.
+4. **Get event details.** Confirmed guests receive private venue information when the host's event policy permits it.
+5. **Check in at the door.** The host records attendance for members and their guests.
 
-## How RSVP Society works
-
-1. **Build the community.** People request membership and provide basic information such as location. The host reviews each request before approving access.
-2. **Create the event.** The host defines capacity, guest rules, event details and when private information such as the venue should be released.
-3. **Invite the right audience.** Invitation waves give priority members the first opportunity to respond before expanding to additional members.
-4. **Manage the conversation.** Jade handles invitations, RSVPs, +1s, cancellations, reminders and common questions through text while the application enforces event rules.
-5. **Keep the guest list current.** Confirmations, cancellations and guest changes update expected attendance as the event changes.
-6. **Run the door.** Check-in distinguishes members from non-member guests and records who actually attended.
-7. **Grow the community.** Non-member guests can be identified as potential future members after experiencing an event.
-8. **Improve future events.** Attendance history helps the host make better decisions about future invitations.
+Members remain part of the community between events. The host can use attendance history to prioritize future invitations and identify non-member guests who may be a good fit for the community.
 
 ## Meet Jade
 
-Jade is RSVP Society's text host—the personality guests interact with from invitation through event day. She is designed to be confident, concise and socially fluent: someone who knows the event and the people coming to it, not a chatbot or scripted customer-service agent.
+Jade is the personality behind RSVP Society's text messages. I designed her to sound like an event host: confident, direct and familiar with the event, rather than a customer-service chatbot.
 
-She handles invitations, RSVPs, +1s, cancellations, reminders and event questions, but her authority is deliberately limited. Jade can interpret a message and use current event and member context; she cannot invent event details, override capacity, approve membership, bypass invitation rules or claim a change succeeded when the application did not save it.
+She handles invitations, replies, guest changes, reminders and common questions. A conversation might involve a member confirming attendance, asking to bring a friend and later changing that arrangement.
 
-**The language model owns the conversation; the application owns the truth.**
+Jade can understand a request and respond using the event and member context, but the application decides what is allowed. It checks invitation eligibility, consent, capacity, guest rules and deadlines before updating the guest list. If a request requires an exception or a judgment call, it goes to the host.
 
-Deterministic services remain authoritative for membership, invitation eligibility, RSVP state, guests, cancellations, capacity, venue-release rules and host approvals. Requests requiring judgment are handed back to the host instead of being improvised by the model.
+That separation lets Jade communicate naturally without giving the language model authority over membership, attendance or private information. Jade should only confirm a change after the application saves it.
 
-## Product decisions
+## Running an event
 
-| Decision | Business reason | Engineering consequence |
-| --- | --- | --- |
-| Membership before invitations | Build a reusable audience across events | Persistent member profiles, location, tiers and attendance history |
-| Staged invitation waves | Prioritize stronger audiences while continuing to fill capacity | Scheduled waves, eligibility rechecks and operator controls |
-| Attendance-based tiers | Actual attendance is a stronger signal than an RSVP alone | Check-in and invitation history contribute to future priority |
-| SMS as the guest channel | Guests can respond without another app | Webhooks, consent controls, idempotency and conversational state |
-| Jade for routine conversation | Keep host attention on decisions and exceptions | AI handles language; deterministic services control state |
-| Human escalation | Group arrangements and exceptions require judgment | Explicit host handoff rather than model improvisation |
-| Configurable venue release | Private events may require tighter information control | Venue visibility becomes an enforced event policy |
-| +1 and cancellation deadlines | Late changes affect capacity and door operations | Time-aware backend rules |
-| One active event | The current operation does not need general event-SaaS complexity | Simpler operations with historical reporting retained |
+Through the host dashboard, the host manages membership requests, member tiers, event settings, invitation audiences, confirmations and attendance.
 
-## Engineering the hard parts
+| Feature | Why it matters |
+| --- | --- |
+| Approved membership | Build an ongoing community instead of collecting a separate list for each event. |
+| Invitation waves | Give priority members the first opportunity to respond, then expand to other eligible members. Preview audiences, recheck eligibility and control automated waves. |
+| Attendance forecasting | Use the configured expected show rate and event capacity to set a [confirmation target](backend/lambda/capacity_policy.py). Confirmations may exceed physical capacity when the forecast anticipates no-shows. |
+| Guest management | Track +1s, guest changes, cancellations and cutoffs alongside member confirmations. |
+| Venue release | Withhold the location from initial invitations and reveal it according to the [event's rules](backend/lambda/event_policy.py). |
+| Door check-in | Record who actually attended, distinguish members from non-member guests and use attendance history for future invitations. |
 
-The challenge is not collecting an RSVP. It is keeping the system correct while people and automated processes change the same event at different times.
+The platform manages one active event at a time and retains historical event records. That fits the way I run events without adding the complexity of a general-purpose event marketplace.
 
-A member can confirm, change a +1, cancel before the deadline or already be attending as another member's guest while another invitation wave is preparing to run. Each action can affect capacity and who should be contacted next.
+## Engineering decisions
 
-RSVP Society treats these as shared-state problems. DynamoDB conditional writes and transactions protect RSVP, guest and capacity changes. Confirmed headcount uses revision-aware reconciliation so stale work cannot overwrite a concurrent change. Members already attending as guests are excluded from later invitation waves. Reviewed audiences are revalidated at send time against current eligibility and consent. Claims and receipt records reduce duplicate processing when webhooks, scheduled work or Lambda invocations retry.
+The difficult part is keeping the guest list accurate when several things happen at once. A member may confirm, cancel or change a +1 just as another invitation wave is being prepared.
 
-Automation is bounded rather than absolute: waves and reminders can progress without constant operator involvement, while the host can inspect audiences, pause automation and retain decisions that should not be delegated.
+- **Consistent guest counts:** DynamoDB conditional writes, transactions and revision-aware reconciliation protect [capacity and RSVP changes](backend/lambda/invite_capacity.py) from conflicting or stale updates.
+- **Reliable invitations:** [Eligibility rules](backend/lambda/invite_logic.py) exclude members already reserved as guests. Audiences are revalidated at send time, and job claims protect against competing manual and scheduled waves.
+- **Safe retries:** Receipt and claim records reduce duplicate processing when SMS webhooks, scheduled jobs or Lambda invocations retry. [Check-in and related attendance updates](backend/lambda/attendance_store.py) are transactional.
+- **AI with defined authority:** [Jade's service](backend/lambda/jade_service.py) supplies contextual responses, while application services enforce event rules and route exceptions to the host.
 
-## Architecture and engineering decisions
+## Architecture
 
-| Component | Role | Why this choice |
-| --- | --- | --- |
-| JavaScript frontend | Membership signup and operations dashboard | Lightweight client with authoritative backend APIs |
-| API Gateway + Python Lambda | Membership, events, invitations, SMS, reminders and check-in | Serverless compute fits intermittent event traffic |
-| DynamoDB | Members, events, invitations, RSVP state and attendance | Conditional writes and transactions support concurrent workflows without database servers |
-| EventBridge Scheduler | Invitation waves, follow-ups and reminders | Runs work when needed instead of continuously polling |
-| SMS provider + language model | Guest communication and contextual responses | Familiar guest channel with business rules kept in application code |
-| CloudFront + AWS WAF | Public delivery and API-edge protection | Caching, TLS, origin controls and request filtering without application servers |
-| Terraform + GitHub Actions | Infrastructure and delivery | Reproducible infrastructure with automated application and IaC validation |
+I chose serverless AWS services because event activity is concentrated around invitations, RSVP deadlines and event day rather than requiring servers to run continuously.
 
-## Efficient by design
+| Component | Responsibility |
+| --- | --- |
+| HTML, CSS and JavaScript (Netlify package) | Public membership request page and host dashboard. |
+| CloudFront, AWS WAF and API Gateway | HTTPS API entry point, request filtering and routing; API caching is disabled. |
+| Python / AWS Lambda | Membership, invitations, SMS conversations, events and check-in. |
+| DynamoDB | Member profiles, events, invitations, confirmations, guests and attendance history. On-demand capacity supports variable activity. |
+| EventBridge Scheduler | Scheduled invitation waves, reminders and follow-ups. |
+| SMS provider / language model | Text delivery and conversational responses; application code remains authoritative. |
+| S3 and a separate CloudFront distribution | Photo storage and cached delivery through an origin protected from direct public S3 access. |
+| Terraform and GitHub Actions | Infrastructure configuration, testing and packaging. |
+| CloudWatch and SNS | Operational dashboards, metrics and alerts. |
 
-The workload is bursty, so the infrastructure is designed not to run like a continuously busy application. Lambda and on-demand DynamoDB scale with activity, EventBridge schedules work only when needed, and CloudFront caches static delivery. Storage lifecycle policies and bounded log retention limit unnecessary persistence.
+## Security and operations
 
-The communication path follows the same principle: deterministic code handles routine state changes and duplicate suppression, while the language model is reserved for interactions where conversational understanding adds value.
+- Authenticated administrative routes and function-specific IAM roles limit access to backend operations.
+- Timestamped HMAC verification protects inbound SMS webhooks. Consent and opt-out checks govern outbound messages.
+- Secrets Manager stores credentials. Event policies control when Jade can disclose venue information.
+- DynamoDB point-in-time recovery and retention settings protect important records, including the audit trail.
+- [CloudWatch dashboards and alerts](backend/terraform/cloudwatch_dashboard.tf) cover API and Lambda errors, throttling, latency and scheduled workflow failures.
+- A [read-only reconciliation workflow](.github/workflows/reconcile-production.yml) checks production records for inconsistencies without changing them.
 
-## Security and trust
+Storage lifecycle policies and bounded log retention limit unnecessary persistence. Deterministic processing handles routine state changes and duplicate suppression without requiring a language model for every operation.
 
-Private events and member information require explicit access and communication boundaries. Administrative routes require authentication, inbound SMS webhooks use timestamped HMAC verification, credentials are stored in AWS Secrets Manager, and Lambda functions use responsibility-specific IAM roles. CloudFront and AWS WAF protect the public API path, while consent and opt-out controls govern outbound messaging.
+## Testing and delivery
 
-Operational data uses retention controls where appropriate. The audit trail has point-in-time recovery, and the private photo store blocks public S3 access in favor of CloudFront Origin Access Control. CI audits Python dependencies, validates application code and Terraform, and builds the Lambda artifact; production infrastructure deployment remains an explicit workflow action.
+The [CI run](https://github.com/JNHolman/rsvp-society/actions/runs/48319327346) passed 349 Python tests and 23 JavaScript tests, plus application packaging, dependency auditing and Terraform validation.
 
-## Why I built it
+Tests cover conflicting guest changes, duplicate check-ins, invitation eligibility, capacity reservations, opt-outs and venue privacy. The CI integration tests use simulated AWS services. Production infrastructure deployment requires an explicit action in the [deployment workflow](.github/workflows/deploy.yml).
 
-RSVP Society grew out of firsthand experience with event promotion and operations: deciding who to invite, balancing capacity, tracking responses, communicating with guests and keeping the door organized when plans change.
-
-I built the platform to turn those operational problems into an engineering system combining product design, Python, event-driven AWS services, infrastructure as code, automation, security controls and conversational AI. Each technical decision supports a real workflow rather than existing simply to demonstrate a cloud service.
