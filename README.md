@@ -26,7 +26,7 @@ Jade sends invitations and reminders and handles the questions and changes that 
 
 - When someone accepts an invitation, the application checks eligibility and available RSVP space before confirming their place.
 - When a member asks to bring a friend, the application checks the event's guest rules and reserves a place if permitted.
-- If a member removes their guest, the reservation is released. One guest is allowed per invitation when the event permits it.
+- One guest is allowed per invitation when the event permits it. Removing a guest before the cutoff releases the reservation; later requests go to the host for approval.
 - When a guest asks for the address, Jade uses the event's venue-release settings to determine what information she can share.
 
 Some questions have clear rules, so Jade doesn't need AI to answer them. Two examples from the [message handler](backend/lambda/sms_handler.py):
@@ -85,12 +85,14 @@ flowchart TD
         Lambda["Python Lambda<br/>Event and guest management"]
         Data[("DynamoDB")]
         Schedule["EventBridge Scheduler"]
-        Monitor["CloudWatch and SNS"]
+        Monitor["CloudWatch"]
+        Alerts["SNS"]
 
         Edge --> API --> Lambda
         Schedule -->|Scheduled work| Lambda
         Lambda <-->|Read and write| Data
         Lambda -.->|Logs and metrics| Monitor
+        Monitor -->|Alarm notifications| Alerts
     end
 
     Lambda <-->|Conversation context| Claude
